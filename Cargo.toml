@@ -1,0 +1,17 @@
+[workspace]
+members = ["core", "app"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Image decoding/resizing is painfully slow in debug builds; optimise deps even in dev.
+[profile.dev.package."*"]
+opt-level = 3

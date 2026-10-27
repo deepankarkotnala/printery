@@ -1,0 +1,17 @@
+[package]
+name = "lustre-core"
+version.workspace = true
+edition.workspace = true
+description = "Layout, rendering and CUPS printing engine for Lustre"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "bmp", "gif"] }
+fast_image_resize = "6"
+jpeg-encoder = "0.7"
+ab_glyph = "0.2"
+ab_glyph_rasterizer = "0.1"
+ttf-parser = "0.25"
+qcms = "0.3"
+base64 = "0.22"

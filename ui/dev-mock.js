@@ -1,0 +1,187 @@
+'use strict';
+// Browser-only stand-in for the Rust backend, so the UI can be opened directly in a
+// browser while designing (open ui/index.html?demo). Inside the app this does nothing.
+(() => {
+  if (window.__TAURI__) return;
+
+  const PAPERS = [
+    ['4x6', '4 × 6 in (10 × 15 cm)', 101.6, 152.4, true], ['5x7', '5 × 7 in (13 × 18 cm)', 127, 177.8, true],
+    ['3.5x5', '3.5 × 5 in (L, 9 × 13 cm)', 88.9, 127, true], ['16x9', '16:9 wide (102 × 181 mm)', 101.6, 180.6, true],
+    ['8x10', '8 × 10 in (20 × 25 cm)', 203.2, 254, true], ['a4', 'A4 (210 × 297 mm)', 210, 297, false],
+    ['letter', 'Letter (8.5 × 11 in)', 215.9, 279.4, false], ['a5', 'A5 (148 × 210 mm)', 148, 210, false],
+    ['a6', 'A6 (105 × 148 mm)', 105, 148, true],
+  ].map(([id, name, w, h, photo]) => ({ id, name, w, h, photo, supported: id !== 'letter', borderless: true, margin_mm: 3 }));
+
+  const choices = list => list.map(([key, label]) => ({ key, label }));
+  const DETAILS = {
+    name: 'EPSON_L8050_Series', nickname: 'EPSON L8050 Series', source: 'ppd', sizes: [], disc: true, disc_page_mm: [120, 120],
+    roles: { media_type: 'EPIJ_Medi', quality: 'EPIJ_Qual', source: 'EPIJ_FdSo', page_setup: 'EPIJ_PSrc', size_aux: 'EPIJ_Size' },
+    papers: PAPERS,
+    options: [
+      { key: 'EPIJ_PSrc', label: 'Page Setup', group: 'Epson', default: '2', choices: choices([['2', 'Standard'], ['3', 'Borderless'], ['25', 'CD/DVD']]) },
+      { key: 'EPIJ_Medi', label: 'Media Type', group: 'Epson', default: '0', choices: choices([['0', 'Plain Paper'], ['92', 'Epson Premium Photo Paper Glossy'], ['15', 'Epson Ultra Glossy'], ['12', 'Epson Premium Photo Paper Semi-Gloss'], ['13', 'Epson Matte'], ['93', 'CD/DVD'], ['145', 'CD/DVD Premium Surface']]) },
+      { key: 'EPIJ_Qual', label: 'Print Quality', group: 'Epson', default: '303', choices: choices([['302', 'Economy'], ['303', 'Normal'], ['305', 'Fine'], ['307', 'Best Quality']]) },
+      { key: 'EPIJ_FdSo', label: 'Paper Source', group: 'Epson', default: '11', choices: choices([['11', 'Rear Paper Feed'], ['2', 'CD/DVD Tray']]) },
+      { key: 'EPIJ_Ink_', label: 'Grayscale', group: 'Color', default: '1', choices: choices([['1', 'Color'], ['0', 'Black/Grayscale']]) },
+      { key: 'EPIJ_CMat', label: 'Color Settings', group: 'Color', default: '0', choices: choices([['0', 'EPSON Color Controls'], ['1', 'ColorSync'], ['3', 'Off (No Color Adjustment)']]) },
+      { key: 'EPIJ_Hori', label: 'Mirror Image', group: 'Extras', default: '0', choices: choices([['0', 'Off'], ['1', 'On']]) },
+    ],
+  };
+
+  const hues = [205, 28, 140, 330, 260, 48, 175, 0];
+  const hash = s => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+  const DIMS = {};
+  function paintPhoto(ctx, path, x, y, w, h) {
+    const hue = hues[hash(path) % hues.length];
+    const g = ctx.createLinearGradient(x, y, x + w, y + h);
+    g.addColorStop(0, `hsl(${hue} 70% 72%)`);
+    g.addColorStop(1, `hsl(${(hue + 40) % 360} 65% 42%)`);
+    ctx.fillStyle = g;
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = 'rgba(255,220,90,.95)';
+    ctx.beginPath(); ctx.arc(x + w * 0.72, y + h * 0.28, Math.min(w, h) * 0.11, 0, 7); ctx.fill();
+    ctx.fillStyle = `hsl(${(hue + 160) % 360} 35% 30% / .75)`;
+    ctx.beginPath(); ctx.moveTo(x, y + h); ctx.lineTo(x + w * 0.35, y + h * 0.5); ctx.lineTo(x + w * 0.6, y + h * 0.78);
+    ctx.lineTo(x + w * 0.78, y + h * 0.6); ctx.lineTo(x + w, y + h * 0.9); ctx.lineTo(x + w, y + h); ctx.fill();
+  }
+  const canvas = (w, h) => Object.assign(document.createElement('canvas'), { width: Math.round(w), height: Math.round(h) });
+
+  function cellsFor(doc, w, h) {
+    const grid = { borderless: [1, 1], bordered: [1, 1], '2up': [1, 2], '4up': [2, 2], '8up': [2, 4], index: [4, 5] }[doc.layout];
+    if (doc.layout === 'borderless') return [{ x: 0, y: 0, w, h }];
+    const [cols, rows] = w <= h ? grid : [grid[1], grid[0]];
+    const m = Math.max(doc.margin_mm, 3), gap = doc.layout === 'index' ? 2 : 3;
+    const cw = (w - 2 * m - gap * (cols - 1)) / cols, ch = (h - 2 * m - gap * (rows - 1)) / rows;
+    const out = [];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) out.push({ x: m + c * (cw + gap), y: m + r * (ch + gap), w: cw, h: ch });
+    return out;
+  }
+
+  function preview({ doc, page, max_px }) {
+    if (doc.mode === 'disc') return discPreview(doc, max_px);
+    const paper = PAPERS.find(p => p.id === doc.paper);
+    const [w, h] = [paper.w, paper.h];
+    const s = Math.min(max_px, 1400) / Math.max(w, h);
+    const cv = canvas(w * s, h * s), ctx = cv.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+    const slots = doc.photos.flatMap((p, i) => Array(p.copies).fill(i));
+    const rects = cellsFor(doc, w, h);
+    const pages = Math.max(1, Math.ceil(slots.length / rects.length));
+    page = Math.min(page, pages - 1);
+    const cells = [];
+    slots.slice(page * rects.length, (page + 1) * rects.length).forEach((idx, k) => {
+      const r = rects[k];
+      ctx.save();
+      if (doc.photos[idx].adjust.grayscale) ctx.filter = 'grayscale(1)';
+      paintPhoto(ctx, doc.photos[idx].path, r.x * s, r.y * s, r.w * s, r.h * s);
+      ctx.restore();
+      cells.push({ x: r.x / w, y: r.y / h, w: r.w / w, h: r.h / h, target: { kind: 'photo', index: idx }, crop_w: 0.8, crop_h: 1, cx: 0.5, cy: 0.5, ppi: idx === 3 ? 118 : 400 });
+    });
+    return { pages, page, w_mm: w, h_mm: h, image: cv.toDataURL('image/jpeg', 0.9), cells };
+  }
+
+  function arcText(ctx, text, cx, cy, r, size, top, color, bold) {
+    ctx.font = `${bold ? 700 : 400} ${size}px -apple-system, "Segoe UI", sans-serif`;
+    ctx.fillStyle = color;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const total = ctx.measureText(text).width;
+    let s = -total / 2;
+    for (const ch of text) {
+      const cw = ctx.measureText(ch).width;
+      const a = (s + cw / 2) / r;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(top ? a : -a);
+      ctx.translate(0, top ? -r : r);
+      ctx.fillText(ch, 0, 0);
+      ctx.restore();
+      s += cw;
+    }
+  }
+
+  function discPreview(doc, max_px) {
+    const d = doc.disc;
+    const S = Math.min(max_px, 1200);
+    const cv = canvas(S, S), ctx = cv.getContext('2d');
+    const px = S / 120, c = S / 2;
+    ctx.fillStyle = '#d6d9e0'; ctx.fillRect(0, 0, S, S);
+    ctx.fillStyle = '#eef0f4'; ctx.beginPath(); ctx.arc(c, c, 60 * px, 0, 7); ctx.fill();
+    ctx.save();
+    ctx.beginPath(); ctx.arc(c, c, d.outer_mm / 2 * px, 0, 2 * Math.PI);
+    ctx.moveTo(c + d.inner_mm / 2 * px, c); ctx.arc(c, c, d.inner_mm / 2 * px, 0, 2 * Math.PI, true); ctx.clip();
+    ctx.fillStyle = d.background; ctx.fillRect(0, 0, S, S);
+    const o = d.outer_mm / 2 * px;
+    if (d.photo) paintPhoto(ctx, d.photo.path, c - o, c - o, 2 * o, 2 * o);
+    const ring = p => (d.inner_mm / 2 + p * (d.outer_mm - d.inner_mm) / 2) * px;
+    for (const t of d.texts) {
+      if (!t.text) continue;
+      const size = t.size_pt * 25.4 / 72 * px;
+      if (t.style === 'straight') {
+        ctx.font = `${t.bold ? 700 : 400} ${size}px -apple-system, sans-serif`; ctx.fillStyle = t.color; ctx.textAlign = 'center';
+        ctx.fillText(t.text, c, c + t.position * o);
+      } else arcText(ctx, t.text, c, c, ring(t.position), size, t.style === 'arc_top', t.color, t.bold);
+    }
+    ctx.restore();
+    ctx.fillStyle = '#d6d9e0'; ctx.beginPath(); ctx.arc(c, c, 7.5 * px, 0, 7); ctx.fill();
+    const cells = d.photo ? [{ x: (c - o) / S, y: (c - o) / S, w: 2 * o / S, h: 2 * o / S, target: { kind: 'disc' }, crop_w: 1, crop_h: 0.66, cx: 0.5, cy: 0.5, ppi: 300 }] : [];
+    return { pages: 1, page: 0, w_mm: 120, h_mm: 120, image: cv.toDataURL('image/jpeg', 0.9), cells };
+  }
+
+  function thumb(path) {
+    const cv = canvas(240, 180);
+    paintPhoto(cv.getContext('2d'), path, 0, 0, 240, 180);
+    return cv.toDataURL('image/jpeg', 0.85);
+  }
+
+  const demoPhotos = ['IMG_2041.HEIC', 'IMG_2044.HEIC', 'beach-sunset.jpg', 'family-2026.jpg', 'IMG_2107.JPG', 'mountains.jpg', 'birthday-cake.png']
+    .map(n => `/Users/me/Pictures/Goa/${n}`);
+  const demo = new URLSearchParams(location.search).has('demo');
+  const mode = new URLSearchParams(location.search).get('mode') || 'photos';
+
+  const handlers = {
+    load_prefs: () => demo ? {
+      doc: {
+        mode, paper: '4x6', layout: new URLSearchParams(location.search).get('layout') || '4up',
+        photos: demoPhotos.map((path, i) => ({ path, copies: i === 1 ? 2 : i === 6 ? 0 : 1, adjust: { grayscale: i === 4 } })),
+        disc: { photo: { path: demoPhotos[2] }, background: '#ffffff', texts: [
+          { text: 'GOA · SUMMER 2026', style: 'arc_top', font: 'sans', bold: true, size_pt: 15, color: '#ffffff', position: 0.62 },
+          { text: 'Family holiday photos', style: 'arc_bottom', font: 'sans', bold: false, size_pt: 10, color: '#ffffff', position: 0.58 },
+        ] },
+      },
+      printer: 'EPSON_L8050_Series', userOpts: { EPSON_L8050_Series: { EPIJ_Qual: '307' } }, copies: 1,
+    } : null,
+    papers: () => PAPERS,
+    list_printers: () => [{ name: 'EPSON_L8050_Series', description: 'EPSON L8050 Series', is_default: true, state: 'idle' }],
+    printer_details: () => DETAILS,
+    plan_options: ({ doc, options }) => ({
+      options: Object.assign({ PageSize: doc.mode === 'disc' ? 'EPCD' : 'EPKG', EPIJ_PSrc: doc.mode === 'disc' ? '25' : doc.layout === 'borderless' ? '3' : '2' }, options, doc.mode === 'disc' ? { EPIJ_Medi: '93', EPIJ_FdSo: '2' } : {}),
+      page_size: 'EPKG', warnings: [],
+    }),
+    load_photos: ({ paths }) => paths.map(path => {
+      DIMS[path] = DIMS[path] || [4032, 3024];
+      return { path, name: path.split('/').pop(), width: 4032, height: 3024, thumb: thumb(path), error: null };
+    }),
+    pick_photos: () => demoPhotos.slice(0, 3),
+    render_preview: preview,
+    print_doc: () => ({ job_id: 'EPSON_L8050_Series-42', options: {}, warnings: [] }),
+    job_active: () => false,
+    diagnostics: () => '(diagnostics are only available in the app)',
+  };
+
+  if (new URLSearchParams(location.search).has('scroll')) {
+    setTimeout(() => {
+      document.querySelector('details.advanced')?.setAttribute('open', '');
+      const el = document.getElementById('inspector');
+      el.scrollTop = el.scrollHeight;
+    }, 1500);
+  }
+
+  window.__TAURI__ = {
+    core: {
+      invoke: (cmd, args) => new Promise((resolve, reject) => setTimeout(() => {
+        try { resolve(handlers[cmd] ? handlers[cmd](args || {}) : null); } catch (e) { reject(e); }
+      }, 5)),
+    },
+  };
+})();

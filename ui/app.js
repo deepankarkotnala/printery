@@ -1,0 +1,947 @@
+'use strict';
+// Lustre UI. All layout and rendering happens in Rust (core/); this file only edits
+// the document, shows the preview Rust returns, and calls print commands.
+
+const invoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
+const LAYOUTS = [
+  { id: 'borderless', name: 'Borderless', grid: [1, 1], bleed: true },
+  { id: 'bordered', name: 'With border', grid: [1, 1] },
+  { id: '2up', name: '2 per sheet', grid: [1, 2] },
+  { id: '4up', name: '4 per sheet', grid: [2, 2] },
+  { id: '8up', name: '8 per sheet', grid: [2, 4] },
+  { id: 'index', name: 'Index · 20', grid: [4, 5] },
+];
+const FONTS = [{ v: 'sans', l: 'Sans' }, { v: 'serif', l: 'Serif' }, { v: 'rounded', l: 'Rounded' }, { v: 'script', l: 'Script' }];
+const LOW_PPI = 150;
+
+const FMT = {
+  plain: v => String(v),
+  pct: v => `${Math.round(v * 100)}%`,
+  signed: v => (v > 0 ? '+' : '') + Math.round(v),
+  mm: v => `${(+v).toFixed(1)}`,
+  pt: v => `${Math.round(v)} pt`,
+  ring: v => `${Math.round(v * 100)}%`,
+  vpos: v => (v > 0 ? '+' : '') + Math.round(v * 100),
+};
+
+const ICON = {
+  rotl: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a5 5 0 1 1 1.5 4.2"/><path d="M3 3v4h4"/></svg>',
+  rotr: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 7a5 5 0 1 0-1.5 4.2"/><path d="M13 3v4H9"/></svg>',
+  refresh: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8A5.5 5.5 0 1 1 11.8 4"/><path d="M12 1.5V4.5H9"/></svg>',
+  trash: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4"/></svg>',
+};
+
+// ------------------------------------------------------------------ state
+
+const newPhoto = path => ({
+  path, copies: 1, rotation: 0, fit: 'fill', zoom: 1, cx: 0.5, cy: 0.5,
+  adjust: { brightness: 0, contrast: 0, saturation: 0, grayscale: false },
+});
+
+const defaultDoc = () => ({
+  mode: 'photos', paper: '4x6', layout: 'borderless', auto_rotate: true, photos: [], margin_mm: 3, disc_page_mm: null,
+  disc: {
+    outer_mm: 116, inner_mm: 43, background: '#ffffff', photo: null,
+    texts: [
+      { text: 'My Album', style: 'arc_top', font: 'sans', bold: true, size_pt: 16, color: '#1d1d1f', position: 0.62 },
+      { text: String(new Date().getFullYear()), style: 'arc_bottom', font: 'sans', bold: false, size_pt: 11, color: '#6e6e73', position: 0.6 },
+    ],
+  },
+});
+
+const S = {
+  doc: defaultDoc(),
+  meta: {},          // path -> { name, width, height, thumb }
+  sel: -1,           // selected index in doc.photos
+  page: 0, pages: 1,
+  pageMM: [101.6, 152.4],
+  cells: [],
+  papers: [],
+  printers: [], printer: null, details: null,
+  userOpts: {},      // printer -> { optionKey: value, '@media:<paperId>': value }
+  copies: 1,
+  plan: null,
+  busy: false,
+  jobs: [],
+  advOpen: false,
+};
+
+function mergeDoc(saved) {
+  const d = defaultDoc();
+  const photo = p => p && Object.assign(newPhoto(p.path), p, { adjust: Object.assign(newPhoto('').adjust, p.adjust) });
+  return Object.assign(d, saved, {
+    photos: (saved.photos || []).map(photo),
+    disc: Object.assign(d.disc, saved.disc || {}, { photo: photo(saved.disc?.photo) || null }),
+  });
+}
+
+const selPhoto = () => (S.doc.mode === 'disc' ? S.doc.disc.photo : S.doc.photos[S.sel]) || null;
+const targetPhoto = t => (t.kind === 'disc' ? S.doc.disc.photo : S.doc.photos[t.index]) || null;
+const currentPaper = () => S.papers.find(p => p.id === S.doc.paper);
+const opt = key => S.details?.options.find(o => o.key === key);
+const printerInfo = () => S.printers.find(p => p.name === S.printer);
+const slotCount = () => S.doc.photos.reduce((n, p) => n + (p.copies || 0), 0);
+const canPrint = () => !S.busy && (S.doc.mode === 'disc' || slotCount() > 0);
+
+// ------------------------------------------------------------------ startup
+
+async function init() {
+  bindStatic();
+  const prefs = await invoke('load_prefs').catch(() => null);
+  if (prefs?.doc) {
+    S.doc = mergeDoc(prefs.doc);
+    S.userOpts = prefs.userOpts || {};
+    S.copies = prefs.copies || 1;
+    S.printer = prefs.printer || null;
+    S.advOpen = !!prefs.advOpen;
+  }
+  S.papers = await invoke('papers').catch(() => []);
+
+  // Re-open last session's photos; drop any that moved or were deleted.
+  const paths = [...new Set([...S.doc.photos.map(p => p.path), S.doc.disc.photo?.path].filter(Boolean))];
+  if (paths.length) {
+    const metas = await invoke('load_photos', { paths }).catch(() => []);
+    metas.filter(m => !m.error).forEach(m => { S.meta[m.path] = m; });
+    S.doc.photos = S.doc.photos.filter(p => S.meta[p.path]);
+    if (S.doc.disc.photo && !S.meta[S.doc.disc.photo.path]) S.doc.disc.photo = null;
+  }
+  S.sel = S.doc.photos.length ? 0 : -1;
+  renderAll();
+  refresh();
+  await loadPrinters();
+}
+
+async function loadPrinters(refreshDriver = false) {
+  try {
+    S.printers = await invoke('list_printers');
+  } catch (e) {
+    S.printers = [];
+    toast(String(e), 'error');
+  }
+  if (!S.printers.some(p => p.name === S.printer)) {
+    const pick = S.printers.find(p => /epson/i.test(p.name) && p.is_default) || S.printers.find(p => /epson/i.test(p.name))
+      || S.printers.find(p => p.is_default) || S.printers[0];
+    S.printer = pick?.name || null;
+  }
+  await loadDetails(refreshDriver);
+}
+
+async function loadDetails(refreshDriver = false) {
+  S.details = null;
+  S.plan = null;
+  renderInspector();
+  if (S.printer) {
+    try {
+      S.details = await invoke('printer_details', { name: S.printer, refresh: refreshDriver });
+      S.papers = S.details.papers;
+    } catch (e) {
+      toast(`Couldn't read printer settings: ${e}`, 'error');
+    }
+  }
+  applyPrinterToDoc();
+  renderAll();
+  refresh();
+}
+
+/** Keep the document consistent with what the printer can do. */
+function applyPrinterToDoc() {
+  let paper = currentPaper();
+  if (S.papers.length && !paper?.supported) {
+    paper = S.papers.find(p => p.supported) || paper;
+    if (paper) S.doc.paper = paper.id;
+  }
+  if (paper && S.doc.layout === 'borderless' && !paper.borderless) S.doc.layout = 'bordered';
+  S.doc.margin_mm = paper?.margin_mm ?? 3;
+  S.doc.disc_page_mm = S.details?.disc_page_mm ?? null;
+}
+
+// ------------------------------------------------------------------ options
+
+function suggestPhotoMedia(o) {
+  if (!o) return null;
+  const by = re => o.choices.find(c => re.test(c.label))?.key;
+  return by(/premium.*glossy/i) || by(/glossy/i) || by(/photo/i) || null;
+}
+
+/** The user's driver choices, plus a glossy-paper default for photo sizes. */
+function effectiveOptions() {
+  const d = S.details;
+  if (!d) return {};
+  const mine = S.userOpts[S.printer] || {};
+  const out = {};
+  for (const [k, v] of Object.entries(mine)) if (!k.startsWith('@')) out[k] = v;
+  const mt = d.roles.media_type;
+  if (mt) {
+    delete out[mt];
+    const pick = mine[`@media:${S.doc.paper}`] ?? (currentPaper()?.photo ? suggestPhotoMedia(opt(mt)) : null);
+    if (pick) out[mt] = pick;
+  }
+  return out;
+}
+
+function setUserOpt(key, value) {
+  const mine = (S.userOpts[S.printer] ||= {});
+  mine[key === '@media' ? `@media:${S.doc.paper}` : key] = value;
+}
+
+const updatePlanSoon = debounce(updatePlan, 120);
+async function updatePlan() {
+  if (!S.printer || !S.details) { S.plan = null; syncPrinterValues(); return; }
+  try {
+    S.plan = await invoke('plan_options', { doc: S.doc, printer: S.printer, options: effectiveOptions() });
+  } catch {
+    S.plan = null;
+  }
+  syncPrinterValues();
+}
+
+// ------------------------------------------------------------------ preview
+
+const pv = { busy: false, dirty: false };
+
+function schedulePreview() {
+  pv.dirty = true;
+  if (!pv.busy) pumpPreview();
+}
+
+async function pumpPreview() {
+  if (!pv.dirty) return;
+  pv.dirty = false;
+  if (S.doc.mode === 'photos' && !S.doc.photos.length) { renderStage(); return; }
+  pv.busy = true;
+  $('#page').classList.add('loading');
+  const st = $('#stage').getBoundingClientRect();
+  const maxPx = Math.min(2400, Math.round(Math.max(st.width, st.height) * (window.devicePixelRatio || 1)));
+  try {
+    applyPreview(await invoke('render_preview', { doc: S.doc, page: S.page, max_px: maxPx }));
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+  $('#page').classList.remove('loading');
+  pv.busy = false;
+  if (pv.dirty) pumpPreview();
+}
+
+function applyPreview(out) {
+  S.pages = out.pages;
+  S.page = out.page;
+  S.pageMM = [out.w_mm, out.h_mm];
+  S.cells = out.cells;
+  $('#pageImg').src = out.image;
+  sizePage();
+  renderCells();
+  renderStage();
+  renderChrome();
+}
+
+function sizePage() {
+  const st = $('#stage').getBoundingClientRect();
+  const [w, h] = S.pageMM;
+  const s = Math.min((st.width - 96) / w, (st.height - 136) / h);
+  const page = $('#page');
+  page.style.width = `${Math.max(40, w * s)}px`;
+  page.style.height = `${Math.max(40, h * s)}px`;
+}
+
+/** Reuses cell elements so an in-progress drag keeps its pointer capture. */
+function renderCells() {
+  const box = $('#cells');
+  while (box.children.length > S.cells.length) box.lastChild.remove();
+  while (box.children.length < S.cells.length) box.appendChild(document.createElement('div'));
+  S.cells.forEach((c, i) => {
+    const el = box.children[i];
+    const p = targetPhoto(c.target);
+    el.dataset.i = i;
+    el.style.cssText = `left:${c.x * 100}%;top:${c.y * 100}%;width:${c.w * 100}%;height:${c.h * 100}%`;
+    el.className = `cell${p?.fit === 'fill' ? ' fill' : ''}`;
+    const low = c.ppi > 0 && c.ppi < LOW_PPI;
+    el.title = low ? `Low resolution: about ${Math.round(c.ppi)} pixels per inch at this size` : 'Drag to reposition · scroll to zoom';
+    el.innerHTML = low ? `<span class="lowres">Low res · ${Math.round(c.ppi)} ppi</span>` : '';
+  });
+  markCells();
+}
+
+function markCells() {
+  $$('#cells .cell').forEach(el => {
+    const t = S.cells[+el.dataset.i]?.target;
+    el.classList.toggle('sel', !!t && (S.doc.mode === 'disc' ? t.kind === 'disc' : t.kind === 'photo' && t.index === S.sel));
+  });
+}
+
+// ------------------------------------------------------------------ render
+
+function renderAll() {
+  renderChrome();
+  renderLibrary();
+  renderStage();
+  renderInspector();
+}
+
+function renderChrome() {
+  $$('#modeSwitch button').forEach(b => b.classList.toggle('on', b.dataset.mode === S.doc.mode));
+
+  const pill = $('#printerPill');
+  const info = printerInfo();
+  const state = !info ? 'none' : S.jobs.length ? 'printing' : info.state;
+  pill.querySelector('.dot').className = `dot ${state}`;
+  pill.querySelector('.name').textContent = !info ? 'No printer' : S.jobs.length ? `Printing on ${info.description}…` : info.description;
+
+  const paper = currentPaper();
+  if (S.doc.mode === 'photos') {
+    const n = slotCount();
+    $('#summary').textContent = n ? `${plural(n, 'print')} · ${plural(S.pages, 'sheet')}` : 'Nothing to print yet';
+    $('#summaryRight').textContent = paper ? paper.name.split(' (')[0] : '';
+  } else {
+    $('#summary').textContent = 'CD/DVD label';
+    $('#summaryRight').textContent = `${S.doc.disc.outer_mm} / ${S.doc.disc.inner_mm} mm`;
+  }
+  $('#jobCopies').textContent = S.copies;
+  const printBtn = $('#printBtn');
+  printBtn.disabled = !canPrint() || !S.printer;
+  printBtn.innerHTML = S.busy ? '<span class="spinner"></span>Preparing…' : S.copies > 1 ? `Print ${S.copies} copies` : 'Print';
+  $('#dialogBtn').disabled = !canPrint();
+  $('#pdfBtn').disabled = !canPrint();
+}
+
+function renderLibrary() {
+  const photos = S.doc.photos;
+  $('#photoCount').textContent = photos.length ? ` · ${photos.length}` : '';
+  $('#libEmpty').hidden = photos.length > 0;
+  $('#addBtn').hidden = !photos.length;
+  const box = $('#thumbs');
+  box.hidden = !photos.length;
+  const disc = S.doc.mode === 'disc';
+  const discPath = S.doc.disc.photo?.path;
+  box.innerHTML = photos.map((p, i) => {
+    const m = S.meta[p.path] || {};
+    const cls = ['thumb',
+      !disc && i === S.sel ? 'sel' : '',
+      !disc && !p.copies ? 'skip' : '',
+      disc && p.path === discPath ? 'sel on-disc' : ''].join(' ');
+    const badge = disc ? '' : !p.copies ? 'Skip' : p.copies > 1 ? `×${p.copies}` : '';
+    return `<div class="${cls}" data-i="${i}" title="${esc(m.name)}${disc ? ' — click to put on the disc' : ''}">`
+      + (m.thumb ? `<img src="${m.thumb}" alt="">` : '')
+      + (badge ? `<span class="badge">${badge}</span>` : '')
+      + `<button type="button" class="x" data-action="remove" data-i="${i}" title="Remove">✕</button></div>`;
+  }).join('');
+}
+
+function renderStage() {
+  const empty = S.doc.mode === 'photos' && !S.doc.photos.length;
+  $('#emptyState').hidden = !empty;
+  $('#page').hidden = empty;
+  $('#page').classList.toggle('disc', S.doc.mode === 'disc');
+  const info = $('#stageInfo');
+  info.hidden = empty;
+  if (S.doc.mode === 'photos') {
+    const layout = LAYOUTS.find(l => l.id === S.doc.layout);
+    info.textContent = `${currentPaper()?.name ?? S.doc.paper} · ${layout?.name ?? ''}`;
+  } else {
+    info.textContent = 'CD/DVD · printable ring shown in colour';
+  }
+  const showPager = !empty && S.pages > 1;
+  $('#pager').hidden = !showPager;
+  $('#pageLabel').textContent = `Sheet ${S.page + 1} of ${S.pages}`;
+  $('#prevPage').disabled = S.page <= 0;
+  $('#nextPage').disabled = S.page >= S.pages - 1;
+}
+
+// ---- inspector building blocks
+
+const options = (items, value) => items.map(i =>
+  `<option value="${esc(i.value)}" ${i.value === value ? 'selected' : ''} ${i.disabled ? 'disabled' : ''}>${esc(i.label)}</option>`).join('');
+
+const slider = (label, bind, min, max, step, value, fmt = 'plain', disabled = false, def = null) =>
+  `<label class="slider"><span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${value}"`
+  + ` data-bind="${bind}" data-type="number" data-fmt="${fmt}" ${def !== null ? `data-default="${def}"` : ''} ${disabled ? 'disabled' : ''}>`
+  + `<output>${FMT[fmt](value)}</output></label>`;
+
+const switchRow = (label, bind, checked) =>
+  `<label class="row"><span>${label}</span><span class="switch"><input type="checkbox" role="switch" data-bind="${bind}" data-type="bool" ${checked ? 'checked' : ''}><i></i></span></label>`;
+
+const selectRow = (label, bind, items, value) =>
+  `<div class="row"><span>${label}</span><select data-bind="${bind}" data-type="string">${options(items, value)}</select></div>`;
+
+const seg = (bind, items, value, extra = '') =>
+  `<div class="seg ${extra}" data-bind="${bind}">${items.map(i => `<button type="button" data-value="${i.v}" class="${i.v === value ? 'on' : ''}">${i.l}</button>`).join('')}</div>`;
+
+const stepper = (action, value) =>
+  `<span class="stepper"><button type="button" data-action="${action}" data-delta="-1">−</button><b>${value}</b><button type="button" data-action="${action}" data-delta="1">+</button></span>`;
+
+const rotateButtons = () =>
+  `<span style="display:flex;gap:2px"><button type="button" class="icon-btn" data-action="rotate" data-delta="-90" title="Rotate left">${ICON.rotl}</button>`
+  + `<button type="button" class="icon-btn" data-action="rotate" data-delta="90" title="Rotate right">${ICON.rotr}</button></span>`;
+
+function adjustBlock(p) {
+  return `<h4>Adjust</h4>
+    ${slider('Brightness', 'sel.adjust.brightness', -100, 100, 1, p.adjust.brightness, 'signed', false, 0)}
+    ${slider('Contrast', 'sel.adjust.contrast', -100, 100, 1, p.adjust.contrast, 'signed', false, 0)}
+    ${slider('Saturation', 'sel.adjust.saturation', -100, 100, 1, p.adjust.saturation, 'signed', p.adjust.grayscale, 0)}
+    ${switchRow('Black &amp; white', 'sel.adjust.grayscale', p.adjust.grayscale)}`;
+}
+
+function layoutSection() {
+  const paper = currentPaper();
+  const tiles = LAYOUTS.map(l => {
+    const [c, r] = l.grid;
+    const off = l.id === 'borderless' && paper && !paper.borderless;
+    return `<button type="button" class="layout-tile ${S.doc.layout === l.id ? 'on' : ''}" data-action="layout" data-value="${l.id}"`
+      + ` ${off ? 'disabled title="Not available borderless on this printer"' : ''}>`
+      + `<span class="mini ${l.bleed ? 'bleed' : ''}" style="grid-template-columns:repeat(${c},1fr);grid-template-rows:repeat(${r},1fr)">${'<i></i>'.repeat(c * r)}</span>${l.name}</button>`;
+  }).join('');
+  const papers = S.papers.map(p => ({ value: p.id, label: p.supported ? p.name : `${p.name} — not supported`, disabled: !p.supported }));
+  return `<section class="card"><header><h3>Layout</h3></header>
+    <div class="layouts">${tiles}</div>
+    <div style="height:8px"></div>
+    ${selectRow('Paper size', 'doc.paper', papers, S.doc.paper)}
+    ${switchRow('Rotate photos to fit', 'doc.auto_rotate', S.doc.auto_rotate)}
+  </section>`;
+}
+
+function photoSection() {
+  const p = selPhoto();
+  if (!p) return '<section class="card"><header><h3>Photo</h3></header><p class="hint">Select a photo to set copies, crop, rotate or adjust it.</p></section>';
+  const m = S.meta[p.path] || {};
+  return `<section class="card"><header><h3>Photo</h3><span class="sub" title="${esc(m.name)}">${esc(m.name)}${m.width ? ` · ${m.width}×${m.height}` : ''}</span></header>
+    <div class="row"><span>Copies</span>${stepper('photo-copies', p.copies)}</div>
+    <div class="row"><span>Fit</span>${seg('sel.fit', [{ v: 'fill', l: 'Fill' }, { v: 'fit', l: 'Whole photo' }], p.fit)}</div>
+    <div class="row"><span>Rotate</span>${rotateButtons()}</div>
+    ${slider('Zoom', 'sel.zoom', 1, 5, 0.01, p.zoom, 'pct', p.fit !== 'fill', 1)}
+    ${p.fit === 'fill' ? '<p class="hint">Drag the photo on the page to reposition it; scroll to zoom.</p>' : ''}
+    ${adjustBlock(p)}
+    <div class="btn-row">
+      <button type="button" class="btn small" data-action="reset-photo">Reset</button>
+      <button type="button" class="btn small" data-action="adjust-all" title="Copy these adjustments to every photo">Apply to all</button>
+      <button type="button" class="btn small danger" data-action="remove-selected">Remove</button>
+    </div>
+  </section>`;
+}
+
+function discSection() {
+  const d = S.doc.disc;
+  const noDisc = S.details && !S.details.disc;
+  return `<section class="card"><header><h3>Disc</h3><span class="sub">printable diameter (mm)</span></header>
+    ${noDisc ? '<p class="hint warn">This printer queue has no CD/DVD option. Add the printer with the Epson driver (not AirPrint) to print discs.</p>' : ''}
+    ${slider('Outer', 'doc.disc.outer_mm', 114, 120, 0.5, d.outer_mm, 'mm', false, 116)}
+    ${slider('Inner', 'doc.disc.inner_mm', 18, 46, 0.5, d.inner_mm, 'mm', false, 43)}
+    <div class="row"><span>Background</span><input type="color" value="${esc(d.background)}" data-bind="doc.disc.background" data-type="string"></div>
+    <p class="hint">Most printable discs are 116 / 43 mm; hub-printable discs go down to 18 mm. Double-click a slider to reset it.</p>
+  </section>`;
+}
+
+function discPhotoSection() {
+  const p = S.doc.disc.photo;
+  if (!p) return '<section class="card"><header><h3>Disc photo</h3></header><p class="hint">Click a photo in the library to use it as the disc background — or leave it plain and just add text.</p></section>';
+  const m = S.meta[p.path] || {};
+  return `<section class="card"><header><h3>Disc photo</h3><span class="sub">${esc(m.name)}</span></header>
+    <div class="row"><span>Rotate</span>${rotateButtons()}</div>
+    ${slider('Zoom', 'sel.zoom', 1, 5, 0.01, p.zoom, 'pct', false, 1)}
+    ${adjustBlock(p)}
+    <div class="btn-row">
+      <button type="button" class="btn small" data-action="reset-photo">Reset</button>
+      <button type="button" class="btn small danger" data-action="remove-disc-photo">Remove from disc</button>
+    </div>
+  </section>`;
+}
+
+function textSection() {
+  const items = S.doc.disc.texts.map((t, i) => `
+    <div class="text-item">
+      <input type="text" value="${esc(t.text)}" placeholder="Type a title…" data-bind="text.${i}.text" data-type="string" spellcheck="false">
+      <div class="tools">${seg(`text.${i}.style`, [{ v: 'arc_top', l: 'Top arc' }, { v: 'arc_bottom', l: 'Bottom arc' }, { v: 'straight', l: 'Straight' }], t.style, 'full')}</div>
+      <div class="tools">
+        <select data-bind="text.${i}.font" data-type="string">${options(FONTS.map(f => ({ value: f.v, label: f.l })), t.font)}</select>
+        <button type="button" class="bold-btn ${t.bold ? 'on' : ''}" data-action="text-bold" data-i="${i}" title="Bold">B</button>
+        <input type="color" value="${esc(t.color)}" data-bind="text.${i}.color" data-type="string" title="Colour">
+        <button type="button" class="icon-btn" data-action="text-remove" data-i="${i}" title="Remove this text">${ICON.trash}</button>
+      </div>
+      ${slider('Size', `text.${i}.size_pt`, 6, 48, 0.5, t.size_pt, 'pt')}
+      ${t.style === 'straight'
+        ? slider('Position', `text.${i}.position`, -1, 1, 0.01, t.position, 'vpos')
+        : slider('Position', `text.${i}.position`, 0, 1, 0.01, t.position, 'ring')}
+    </div>`).join('');
+  return `<section class="card"><header><h3>Text</h3><button type="button" class="btn small" data-action="text-add">Add Text</button></header>
+    ${items || '<p class="hint">Add a title that follows the curve of the disc.</p>'}</section>`;
+}
+
+function optRow(label, key, bindKey, locked) {
+  const o = opt(key);
+  if (!o) return '';
+  return `<div class="row"><span>${esc(label)}</span><select data-opt="${esc(key)}" data-bind="opt.${esc(bindKey)}" data-type="string"`
+    + ` ${locked ? 'disabled title="Chosen automatically for CD/DVD printing"' : ''}>${options(o.choices.map(c => ({ value: c.key, label: c.label })))}</select></div>`;
+}
+
+function printerSection() {
+  const refreshBtn = `<button type="button" class="icon-btn" data-action="refresh-printers" title="Look for printers again">${ICON.refresh}</button>`;
+  if (!S.printers.length) {
+    return `<section class="card"><header><h3>Printer</h3>${refreshBtn}</header>
+      <p class="hint">No printers found. Add your Epson in <b>System Settings → Printers &amp; Scanners</b>. For CD/DVD printing pick the “EPSON … Series” driver rather than AirPrint.</p></section>`;
+  }
+  const d = S.details;
+  let html = `<section class="card"><header><h3>Printer</h3>${refreshBtn}</header>
+    <select class="full" data-action-change="printer">${options(S.printers.map(p => ({ value: p.name, label: p.description + (p.state === 'disabled' ? ' (paused)' : '') })), S.printer)}</select>
+    <div style="height:6px"></div>`;
+  if (!d) return `${html}<p class="hint">Reading driver settings…</p></section>`;
+  if (d.source === 'lpoptions') html += '<p class="hint">Driver labels unavailable — showing raw option codes.</p>';
+  if (d.source === 'none') html += '<p class="hint warn">Couldn’t read this printer’s settings; it will print with its defaults.</p>';
+  const r = d.roles;
+  const disc = S.doc.mode === 'disc';
+  if (r.media_type) html += optRow('Paper type', r.media_type, '@media', disc);
+  if (r.quality) html += optRow('Quality', r.quality, r.quality, false);
+  if (r.source && !disc && (opt(r.source)?.choices.length ?? 0) > 1) html += optRow('Paper source', r.source, r.source, false);
+  html += '<div id="planWarnings"></div>';
+
+  const managed = new Set(['PageSize', 'PageRegion', r.media_type, r.quality, r.source, r.page_setup, r.size_aux].filter(Boolean));
+  const groups = {};
+  d.options.filter(o => !managed.has(o.key) && o.choices.length > 1).forEach(o => (groups[o.group] ||= []).push(o));
+  html += `<details class="advanced" ${S.advOpen ? 'open' : ''}><summary>All driver settings</summary>
+    ${Object.entries(groups).map(([g, os]) => `<div class="adv-group"><h5>${esc(g)}</h5>${os.map(o => optRow(o.label, o.key, o.key, false)).join('')}</div>`).join('')}
+    <div class="sends" id="sends" title="Exactly what is sent to the printer"></div>
+    <div class="btn-row"><button type="button" class="link" data-action="diagnostics">Printer diagnostics…</button></div>
+  </details></section>`;
+  return html;
+}
+
+function renderInspector() {
+  const body = $('#inspector');
+  const top = body.scrollTop;
+  body.innerHTML = (S.doc.mode === 'photos'
+    ? layoutSection() + photoSection()
+    : discSection() + discPhotoSection() + textSection()) + printerSection();
+  body.scrollTop = top;
+  syncPrinterValues();
+}
+
+function syncPrinterValues() {
+  const planned = S.plan?.options || {};
+  const eff = effectiveOptions();
+  $$('select[data-opt]').forEach(sel => {
+    const k = sel.dataset.opt;
+    const v = planned[k] ?? eff[k] ?? opt(k)?.default;
+    if (v != null) sel.value = v;
+  });
+  const w = $('#planWarnings');
+  if (w) w.innerHTML = (S.plan?.warnings || []).map(x => `<p class="hint warn">${esc(x)}</p>`).join('');
+  const s = $('#sends');
+  if (s) s.textContent = Object.entries(planned).map(([k, v]) => `${k}=${v}`).join('  ') || '(printer defaults)';
+}
+
+// ------------------------------------------------------------------ editing
+
+const savePrefs = debounce(() => {
+  invoke('save_prefs', { prefs: { v: 1, doc: S.doc, printer: S.printer, userOpts: S.userOpts, copies: S.copies, advOpen: S.advOpen } }).catch(() => {});
+}, 600);
+
+/** Something in the document changed. */
+function refresh() {
+  schedulePreview();
+  updatePlanSoon();
+  savePrefs();
+  renderChrome();
+}
+
+function resolve(path) {
+  const [root, ...rest] = path.split('.');
+  let obj = root === 'doc' ? S.doc : root === 'sel' ? selPhoto() : root === 'text' ? S.doc.disc.texts : null;
+  for (let i = 0; i < rest.length - 1 && obj; i++) obj = obj[rest[i]];
+  return [obj, rest[rest.length - 1]];
+}
+
+function setBind(path, value) {
+  if (path.startsWith('opt.')) {
+    setUserOpt(path.slice(4), value);
+    refresh();
+    return;
+  }
+  const [obj, key] = resolve(path);
+  if (!obj) return;
+  obj[key] = value;
+
+  if (path === 'doc.paper') {
+    applyPrinterToDoc();
+    S.page = 0;
+    renderInspector();
+    renderStage();
+  } else if (/^text\.\d+\.style$/.test(path)) {
+    obj.position = value === 'straight' ? -0.62 : 0.6;
+    renderInspector();
+  } else if (path === 'sel.fit' || path === 'sel.adjust.grayscale') {
+    renderInspector();
+    renderCells();
+  }
+  refresh();
+}
+
+function readInput(el) {
+  if (el.dataset.type === 'bool') return el.checked;
+  if (el.dataset.type === 'number') return parseFloat(el.value);
+  return el.value;
+}
+
+function addCopies(photo, delta) {
+  photo.copies = clamp((photo.copies || 0) + delta, 0, 99);
+}
+
+function selectPhoto(i) {
+  S.sel = i;
+  renderLibrary();
+  renderInspector();
+  markCells();
+  // Jump to the sheet that shows this photo.
+  const per = { borderless: 1, bordered: 1, '2up': 2, '4up': 4, '8up': 8, index: 20 }[S.doc.layout];
+  const before = S.doc.photos.slice(0, i).reduce((n, p) => n + (p.copies || 0), 0);
+  const page = S.doc.photos[i]?.copies ? Math.floor(before / per) : S.page;
+  if (page !== S.page) { S.page = page; schedulePreview(); }
+}
+
+function setDiscPhoto(path) {
+  if (S.doc.disc.photo?.path !== path) S.doc.disc.photo = newPhoto(path);
+  renderLibrary();
+  renderInspector();
+  refresh();
+}
+
+function removePhoto(i) {
+  const [gone] = S.doc.photos.splice(i, 1);
+  if (gone && S.doc.disc.photo?.path === gone.path) S.doc.disc.photo = null;
+  if (S.sel >= S.doc.photos.length) S.sel = S.doc.photos.length - 1;
+  S.page = Math.min(S.page, Math.max(0, S.pages - 1));
+  renderAll();
+  refresh();
+}
+
+async function addPaths(paths) {
+  if (!paths?.length) return;
+  const slow = setTimeout(() => toast(`Opening ${plural(paths.length, 'item')}…`), 400);
+  let metas = [];
+  try {
+    metas = await invoke('load_photos', { paths });
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+  clearTimeout(slow);
+  const known = new Set(S.doc.photos.map(p => p.path));
+  const failed = [];
+  let first = -1;
+  for (const m of metas) {
+    if (m.error) { failed.push(m.name); continue; }
+    S.meta[m.path] = m;
+    if (known.has(m.path)) continue;
+    known.add(m.path);
+    const p = newPhoto(m.path);
+    if (S.doc.mode === 'disc') p.copies = 0; // added for the disc: in the library, not on photo sheets
+    S.doc.photos.push(p);
+    if (first < 0) first = S.doc.photos.length - 1;
+  }
+  if (failed.length) toast(`Couldn’t open ${failed.slice(0, 3).join(', ')}${failed.length > 3 ? ` and ${failed.length - 3} more` : ''}`, 'error', 7000);
+  if (first >= 0) {
+    if (S.doc.mode === 'disc' && !S.doc.disc.photo) S.doc.disc.photo = newPhoto(S.doc.photos[first].path);
+    S.sel = S.sel < 0 ? first : S.sel;
+  }
+  renderAll();
+  refresh();
+}
+
+async function addViaDialog() {
+  const paths = await invoke('pick_photos').catch(e => { toast(String(e), 'error'); return []; });
+  await addPaths(paths);
+}
+
+// ------------------------------------------------------------------ printing
+
+function printerLabel() {
+  return printerInfo()?.description || S.printer;
+}
+
+async function busy(label, fn) {
+  if (S.busy) return;
+  S.busy = true;
+  renderChrome();
+  try {
+    await fn();
+  } catch (e) {
+    toast(String(e), 'error', 8000);
+  } finally {
+    S.busy = false;
+    renderChrome();
+  }
+}
+
+function doPrint() {
+  if (!canPrint()) return;
+  if (!S.printer) return toast('No printer found. Add your Epson in System Settings → Printers & Scanners.', 'error');
+  busy('print', async () => {
+    const r = await invoke('print_doc', { doc: S.doc, request: { printer: S.printer, options: effectiveOptions(), copies: S.copies } });
+    toast(`Sent to ${printerLabel()}`, 'ok');
+    (r.warnings || []).forEach(w => toast(w, 'warn', 7000));
+    watchJob(r.job_id);
+  });
+}
+
+function doDialog() {
+  if (!canPrint()) return;
+  busy('dialog', async () => {
+    await invoke('print_dialog', { doc: S.doc, printer: S.printer, options: effectiveOptions() });
+  });
+}
+
+function doPdf() {
+  if (!canPrint()) return;
+  busy('pdf', async () => {
+    const path = await invoke('export_pdf', { doc: S.doc });
+    if (path) toast(`Saved ${path.split(/[\\/]/).pop()}`, 'ok');
+  });
+}
+
+function watchJob(id) {
+  const printer = S.printer;
+  S.jobs.push(id);
+  renderChrome();
+  const started = Date.now();
+  const tick = async () => {
+    const active = await invoke('job_active', { printer, job_id: id }).catch(() => false);
+    if (active && Date.now() - started < 30 * 60e3) { setTimeout(tick, 2500); return; }
+    S.jobs = S.jobs.filter(j => j !== id);
+    renderChrome();
+    if (!active) toast('Print job finished', 'ok');
+  };
+  setTimeout(tick, 2500);
+}
+
+async function showDiagnostics() {
+  const dlg = $('#diagDialog');
+  $('#diagText').textContent = 'Collecting…';
+  dlg.showModal();
+  $('#diagText').textContent = await invoke('diagnostics', { printer: S.printer }).catch(e => String(e));
+}
+
+// ------------------------------------------------------------------ toasts
+
+function toast(msg, kind = 'info', ms = 3800) {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), ms);
+  while ($('#toasts').children.length > 4) $('#toasts').firstChild.remove();
+}
+
+// ------------------------------------------------------------------ events
+
+function bindStatic() {
+  $$('#modeSwitch button').forEach(b => b.addEventListener('click', () => {
+    if (S.doc.mode === b.dataset.mode) return;
+    S.doc.mode = b.dataset.mode;
+    S.page = 0;
+    S.cells = [];
+    renderCells();
+    renderAll();
+    refresh();
+  }));
+  ['#addBtn', '#addBtn2', '#addBtn3'].forEach(s => $(s).addEventListener('click', addViaDialog));
+  $('#printBtn').addEventListener('click', doPrint);
+  $('#dialogBtn').addEventListener('click', doDialog);
+  $('#pdfBtn').addEventListener('click', doPdf);
+  $('#prevPage').addEventListener('click', () => { S.page = Math.max(0, S.page - 1); schedulePreview(); });
+  $('#nextPage').addEventListener('click', () => { S.page = Math.min(S.pages - 1, S.page + 1); schedulePreview(); });
+  $('#printerPill').addEventListener('click', () => $('#inspector .card:last-child')?.scrollIntoView({ behavior: 'smooth' }));
+
+  // Library
+  $('#thumbs').addEventListener('click', e => {
+    const x = e.target.closest('[data-action="remove"]');
+    if (x) { e.stopPropagation(); removePhoto(+x.dataset.i); return; }
+    const t = e.target.closest('.thumb');
+    if (!t) return;
+    const i = +t.dataset.i;
+    if (S.doc.mode === 'disc') setDiscPhoto(S.doc.photos[i].path);
+    else selectPhoto(i);
+  });
+
+  // Inspector: inputs
+  const inspector = $('#inspector');
+  inspector.addEventListener('input', e => {
+    const el = e.target;
+    if (!el.dataset.bind || el.tagName === 'SELECT') return;
+    if (el.type === 'range') el.nextElementSibling.textContent = FMT[el.dataset.fmt || 'plain'](parseFloat(el.value));
+    if (el.type === 'checkbox') return; // handled on change
+    setBind(el.dataset.bind, readInput(el));
+  });
+  inspector.addEventListener('change', e => {
+    const el = e.target;
+    if (el.dataset.actionChange === 'printer') {
+      S.printer = el.value;
+      loadDetails();
+      savePrefs();
+      return;
+    }
+    if (el.dataset.bind && (el.tagName === 'SELECT' || el.type === 'checkbox')) setBind(el.dataset.bind, readInput(el));
+  });
+  inspector.addEventListener('dblclick', e => {
+    const el = e.target;
+    if (el.type === 'range' && el.dataset.default != null) {
+      el.value = el.dataset.default;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
+  inspector.addEventListener('toggle', e => {
+    if (e.target.matches('details.advanced')) { S.advOpen = e.target.open; savePrefs(); }
+  }, true);
+
+  // Inspector + print bar: buttons
+  const onClick = e => {
+    const segBtn = e.target.closest('.seg button');
+    if (segBtn) {
+      const segEl = segBtn.parentElement;
+      $$('button', segEl).forEach(b => b.classList.toggle('on', b === segBtn));
+      setBind(segEl.dataset.bind, segBtn.dataset.value);
+      return;
+    }
+    const a = e.target.closest('[data-action]');
+    if (!a) return;
+    const delta = +a.dataset.delta || 0;
+    const p = selPhoto();
+    switch (a.dataset.action) {
+      case 'layout':
+        S.doc.layout = a.dataset.value;
+        S.page = 0;
+        renderInspector();
+        renderStage();
+        refresh();
+        break;
+      case 'photo-copies':
+        if (p) { addCopies(p, delta); renderLibrary(); renderInspector(); refresh(); }
+        break;
+      case 'job-copies':
+        S.copies = clamp(S.copies + delta, 1, 99);
+        refresh();
+        break;
+      case 'rotate':
+        if (p) { p.rotation = (((p.rotation + delta) % 360) + 360) % 360; p.cx = p.cy = 0.5; refresh(); }
+        break;
+      case 'reset-photo':
+        if (p) { Object.assign(p, { rotation: 0, fit: 'fill', zoom: 1, cx: 0.5, cy: 0.5, adjust: newPhoto('').adjust }); renderInspector(); refresh(); }
+        break;
+      case 'adjust-all':
+        if (p) { S.doc.photos.forEach(q => { q.adjust = { ...p.adjust }; }); toast('Adjustments applied to all photos', 'ok'); refresh(); }
+        break;
+      case 'remove-selected':
+        if (S.sel >= 0) removePhoto(S.sel);
+        break;
+      case 'remove-disc-photo':
+        S.doc.disc.photo = null;
+        renderLibrary();
+        renderInspector();
+        refresh();
+        break;
+      case 'text-add':
+        S.doc.disc.texts.push({ text: '', style: S.doc.disc.texts.some(t => t.style === 'arc_top') ? 'arc_bottom' : 'arc_top', font: 'sans', bold: false, size_pt: 12, color: '#1d1d1f', position: 0.6 });
+        renderInspector();
+        $$('.text-item input[type="text"]').pop()?.focus();
+        refresh();
+        break;
+      case 'text-remove':
+        S.doc.disc.texts.splice(+a.dataset.i, 1);
+        renderInspector();
+        refresh();
+        break;
+      case 'text-bold': {
+        const t = S.doc.disc.texts[+a.dataset.i];
+        t.bold = !t.bold;
+        a.classList.toggle('on', t.bold);
+        refresh();
+        break;
+      }
+      case 'refresh-printers':
+        loadPrinters(true);
+        break;
+      case 'diagnostics':
+        showDiagnostics();
+        break;
+    }
+  };
+  inspector.addEventListener('click', onClick);
+  $('.print-bar').addEventListener('click', onClick);
+
+  // Page: select, drag to pan, scroll to zoom
+  const cells = $('#cells');
+  let drag = null;
+  cells.addEventListener('pointerdown', e => {
+    const el = e.target.closest('.cell');
+    if (!el) return;
+    const c = S.cells[+el.dataset.i];
+    if (c.target.kind === 'photo' && S.sel !== c.target.index) {
+      S.sel = c.target.index;
+      renderLibrary();
+      renderInspector();
+      markCells();
+    }
+    const p = targetPhoto(c.target);
+    if (!p || p.fit !== 'fill') return;
+    drag = { el, p, x: e.clientX, y: e.clientY, cx: c.cx, cy: c.cy, cw: c.crop_w, ch: c.crop_h };
+    el.setPointerCapture(e.pointerId);
+  });
+  cells.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const r = drag.el.getBoundingClientRect();
+    drag.p.cx = clamp(drag.cx - ((e.clientX - drag.x) / r.width) * drag.cw, 0, 1);
+    drag.p.cy = clamp(drag.cy - ((e.clientY - drag.y) / r.height) * drag.ch, 0, 1);
+    schedulePreview();
+  });
+  const endDrag = () => { if (drag) { drag = null; refresh(); } };
+  cells.addEventListener('pointerup', endDrag);
+  cells.addEventListener('pointercancel', endDrag);
+  cells.addEventListener('wheel', e => {
+    const el = e.target.closest('.cell');
+    const c = el && S.cells[+el.dataset.i];
+    const p = c && targetPhoto(c.target);
+    if (!p || p.fit !== 'fill') return;
+    e.preventDefault();
+    p.zoom = clamp(p.zoom * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0025)), 1, 5);
+    const zs = $('input[data-bind="sel.zoom"]');
+    if (zs && p === selPhoto()) { zs.value = p.zoom; zs.nextElementSibling.textContent = FMT.pct(p.zoom); }
+    refresh();
+  }, { passive: false });
+
+  // Dialog
+  $$('#diagDialog [data-close]').forEach(b => b.addEventListener('click', () => $('#diagDialog').close()));
+  $('#diagCopy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText($('#diagText').textContent); toast('Copied', 'ok'); } catch { toast('Select the text and press ⌘C', 'warn'); }
+  });
+
+  // Keyboard
+  document.addEventListener('keydown', e => {
+    const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName);
+    const mod = e.metaKey || e.ctrlKey;
+    const k = e.key.toLowerCase();
+    if (mod && k === 'o') { e.preventDefault(); addViaDialog(); }
+    else if (mod && k === 'p') { e.preventDefault(); e.shiftKey ? doDialog() : doPrint(); }
+    else if (typing) return;
+    else if ((e.key === 'Delete' || e.key === 'Backspace') && S.doc.mode === 'photos' && S.sel >= 0) { e.preventDefault(); removePhoto(S.sel); }
+    else if (e.key === 'ArrowRight' && S.page < S.pages - 1) { S.page++; schedulePreview(); }
+    else if (e.key === 'ArrowLeft' && S.page > 0) { S.page--; schedulePreview(); }
+  });
+
+  // Window resize: refit now, re-render sharper after.
+  const sharpen = debounce(schedulePreview, 250);
+  window.addEventListener('resize', () => { sizePage(); sharpen(); });
+
+  // Files dragged in from Finder.
+  const webview = window.__TAURI__.webview?.getCurrentWebview?.();
+  webview?.onDragDropEvent(ev => {
+    const p = ev.payload;
+    if (p.type === 'enter' || p.type === 'over') $('#dropOverlay').hidden = false;
+    else if (p.type === 'leave') $('#dropOverlay').hidden = true;
+    else if (p.type === 'drop') { $('#dropOverlay').hidden = true; addPaths(p.paths); }
+  });
+  document.addEventListener('dragover', e => e.preventDefault());
+  document.addEventListener('drop', e => e.preventDefault());
+}
+
+init().catch(e => toast(`Startup failed: ${e}`, 'error', 10000));

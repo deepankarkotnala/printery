@@ -1,0 +1,256 @@
+//! The print document: everything the UI edits, sent to the core as JSON.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Photos,
+    Disc,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Layout {
+    #[default]
+    #[serde(rename = "borderless")]
+    Borderless,
+    #[serde(rename = "bordered")]
+    Bordered,
+    #[serde(rename = "2up")]
+    Two,
+    #[serde(rename = "4up")]
+    Four,
+    #[serde(rename = "8up")]
+    Eight,
+    #[serde(rename = "index")]
+    Index,
+}
+
+impl Layout {
+    /// Grid as (columns across the short side, rows along the long side).
+    pub fn grid(self) -> (u32, u32) {
+        match self {
+            Layout::Borderless | Layout::Bordered => (1, 1),
+            Layout::Two => (1, 2),
+            Layout::Four => (2, 2),
+            Layout::Eight => (2, 4),
+            Layout::Index => (4, 5),
+        }
+    }
+
+    pub fn per_page(self) -> usize {
+        let (c, r) = self.grid();
+        (c * r) as usize
+    }
+
+    pub fn is_borderless(self) -> bool {
+        self == Layout::Borderless
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    /// Fill the cell, cropping the overflow (pan/zoom picks the crop).
+    #[default]
+    Fill,
+    /// Show the whole photo, leaving white bars.
+    Fit,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Adjust {
+    /// -100..=100
+    pub brightness: f32,
+    /// -100..=100
+    pub contrast: f32,
+    /// -100..=100
+    pub saturation: f32,
+    pub grayscale: bool,
+}
+
+impl Adjust {
+    pub fn is_identity(&self) -> bool {
+        self.brightness == 0.0 && self.contrast == 0.0 && self.saturation == 0.0 && !self.grayscale
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Photo {
+    pub path: String,
+    /// How many times this photo is placed in the layout (0 = skip).
+    pub copies: u32,
+    /// User rotation in degrees, multiple of 90.
+    pub rotation: i32,
+    pub fit: Fit,
+    /// 1.0 = no zoom.
+    pub zoom: f32,
+    /// Crop centre, as a fraction of the (rotated) photo.
+    pub cx: f32,
+    pub cy: f32,
+    pub adjust: Adjust,
+}
+
+impl Default for Photo {
+    fn default() -> Self {
+        Photo {
+            path: String::new(),
+            copies: 1,
+            rotation: 0,
+            fit: Fit::Fill,
+            zoom: 1.0,
+            cx: 0.5,
+            cy: 0.5,
+            adjust: Adjust::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextStyle {
+    #[default]
+    ArcTop,
+    ArcBottom,
+    Straight,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontFamily {
+    #[default]
+    Sans,
+    Serif,
+    Rounded,
+    Script,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextItem {
+    pub text: String,
+    pub style: TextStyle,
+    pub font: FontFamily,
+    pub bold: bool,
+    pub size_pt: f32,
+    /// `#rrggbb`
+    pub color: String,
+    /// Arc styles: 0 = inner edge of the ring, 1 = outer edge.
+    /// Straight: -1 = top of the disc, 0 = centre, 1 = bottom.
+    pub position: f32,
+}
+
+impl Default for TextItem {
+    fn default() -> Self {
+        TextItem {
+            text: String::new(),
+            style: TextStyle::ArcTop,
+            font: FontFamily::Sans,
+            bold: false,
+            size_pt: 14.0,
+            color: "#1d1d1f".into(),
+            position: 0.55,
+        }
+    }
+}
+
+pub const DISC_OUTER_RANGE: (f32, f32) = (114.0, 120.0);
+pub const DISC_INNER_RANGE: (f32, f32) = (18.0, 46.0);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Disc {
+    /// Printable outer diameter (mm).
+    pub outer_mm: f32,
+    /// Printable inner (hub) diameter (mm).
+    pub inner_mm: f32,
+    /// `#rrggbb`
+    pub background: String,
+    pub photo: Option<Photo>,
+    pub texts: Vec<TextItem>,
+}
+
+impl Default for Disc {
+    fn default() -> Self {
+        Disc {
+            outer_mm: 116.0,
+            inner_mm: 43.0,
+            background: "#ffffff".into(),
+            photo: None,
+            texts: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Doc {
+    pub mode: Mode,
+    /// Paper id from [`crate::paper::PAPERS`].
+    pub paper: String,
+    pub layout: Layout,
+    /// Turn photos 90° when that matches the cell better.
+    pub auto_rotate: bool,
+    pub photos: Vec<Photo>,
+    /// Smallest margin the printer can do on this paper (bordered layouts).
+    pub margin_mm: f32,
+    pub disc: Disc,
+    /// CD/DVD page size reported by the printer driver; 120 × 120 mm otherwise.
+    pub disc_page_mm: Option<[f32; 2]>,
+}
+
+impl Default for Doc {
+    fn default() -> Self {
+        Doc {
+            mode: Mode::Photos,
+            paper: "4x6".into(),
+            layout: Layout::Borderless,
+            auto_rotate: true,
+            photos: Vec::new(),
+            margin_mm: 3.0,
+            disc: Disc::default(),
+            disc_page_mm: None,
+        }
+    }
+}
+
+/// Parses `#rgb` / `#rrggbb`; anything else is black.
+pub fn parse_color(s: &str) -> [u8; 3] {
+    let h = s.trim().trim_start_matches('#');
+    let digits: Vec<u8> = h.chars().filter_map(|c| c.to_digit(16).map(|d| d as u8)).collect();
+    match digits.len() {
+        3 => [digits[0] * 17, digits[1] * 17, digits[2] * 17],
+        6 => [
+            digits[0] * 16 + digits[1],
+            digits[2] * 16 + digits[3],
+            digits[4] * 16 + digits[5],
+        ],
+        _ => [0, 0, 0],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors() {
+        assert_eq!(parse_color("#ff8000"), [255, 128, 0]);
+        assert_eq!(parse_color("#fff"), [255, 255, 255]);
+        assert_eq!(parse_color("nope"), [0, 0, 0]);
+    }
+
+    #[test]
+    fn doc_json_roundtrip_with_defaults() {
+        let doc: Doc = serde_json::from_str(r#"{"layout":"4up","photos":[{"path":"/a.jpg"}]}"#).unwrap();
+        assert_eq!(doc.layout, Layout::Four);
+        assert_eq!(doc.paper, "4x6");
+        assert_eq!(doc.photos[0].copies, 1);
+        assert_eq!(doc.photos[0].zoom, 1.0);
+        let back: Doc = serde_json::from_str(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back, doc);
+    }
+}

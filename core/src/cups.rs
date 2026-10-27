@@ -1,0 +1,518 @@
+//! Talks to the macOS print system (CUPS) through its standard command-line
+//! tools — `lpstat`, `lpoptions`, `lp` — which ship with every Mac. No private
+//! APIs, no Epson code: the installed Epson driver (or AirPrint) does the rest.
+
+use crate::model::{Doc, Mode};
+use crate::paper::{self, Paper};
+use crate::ppd::{self, PageSize, Ppd, PpdOption};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+fn tool(name: &str) -> String {
+    // GUI apps get a minimal PATH; the CUPS tools live in /usr/bin on macOS.
+    let full = format!("/usr/bin/{name}");
+    if Path::new(&full).exists() { full } else { name.to_string() }
+}
+
+fn run(name: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(tool(name))
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()
+        .map_err(|e| format!("Could not run {name}: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { format!("{name} failed ({})", out.status) } else { err });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct PrinterInfo {
+    /// CUPS queue name, e.g. `EPSON_L8050_Series`.
+    pub name: String,
+    /// Human name, e.g. `EPSON L8050 Series`.
+    pub description: String,
+    pub is_default: bool,
+    /// `idle`, `printing` or `disabled`.
+    pub state: String,
+    #[serde(skip)]
+    pub ppd_path: Option<String>,
+}
+
+pub fn list_printers() -> Result<Vec<PrinterInfo>, String> {
+    let default = run("lpstat", &["-d"])
+        .ok()
+        .and_then(|s| s.split_once(':').map(|(_, n)| n.trim().to_string()))
+        .filter(|n| !n.is_empty());
+    // `lpstat` exits non-zero when no printers are installed — that's an empty list.
+    let text = run("lpstat", &["-l", "-p"]).unwrap_or_default();
+    Ok(parse_lpstat(&text, default.as_deref()))
+}
+
+fn parse_lpstat(text: &str, default: Option<&str>) -> Vec<PrinterInfo> {
+    let mut printers: Vec<PrinterInfo> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("printer ") {
+            let name = rest.split_whitespace().next().unwrap_or_default().to_string();
+            let state = if rest.contains("disabled") {
+                "disabled"
+            } else if rest.contains("now printing") {
+                "printing"
+            } else {
+                "idle"
+            };
+            printers.push(PrinterInfo {
+                is_default: Some(name.as_str()) == default,
+                description: name.replace('_', " "),
+                name,
+                state: state.into(),
+                ppd_path: None,
+            });
+        } else if let Some(p) = printers.last_mut() {
+            let t = line.trim();
+            if let Some(d) = t.strip_prefix("Description:") {
+                if !d.trim().is_empty() {
+                    p.description = d.trim().to_string();
+                }
+            } else if let Some(i) = t.strip_prefix("Interface:") {
+                p.ppd_path = Some(i.trim().to_string());
+            }
+        }
+    }
+    printers
+}
+
+/// Where the driver options came from.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum OptionSource {
+    Ppd,
+    Lpoptions,
+    None,
+}
+
+pub fn load_ppd(printer: &str) -> (Ppd, OptionSource) {
+    let interface = list_printers()
+        .ok()
+        .and_then(|ps| ps.into_iter().find(|p| p.name == printer))
+        .and_then(|p| p.ppd_path)
+        .filter(|p| p.ends_with(".ppd"));
+    let files = interface
+        .into_iter()
+        .chain([format!("/etc/cups/ppd/{printer}.ppd"), format!("/private/etc/cups/ppd/{printer}.ppd")]);
+    for f in files {
+        if let Ok(bytes) = std::fs::read(&f) {
+            return (ppd::parse(&ppd::decode_bytes(&bytes)), OptionSource::Ppd);
+        }
+    }
+    // cupsd also serves every queue's PPD on localhost.
+    let url = format!("http://localhost:631/printers/{}.ppd", url_path(printer));
+    if let Ok(out) = Command::new(tool("curl")).args(["-fsS", "--max-time", "3", &url]).output() {
+        if out.status.success() && out.stdout.starts_with(b"*PPD-Adobe") {
+            return (ppd::parse(&ppd::decode_bytes(&out.stdout)), OptionSource::Ppd);
+        }
+    }
+    match run("lpoptions", &["-p", printer, "-l"]) {
+        Ok(t) if !t.trim().is_empty() => (ppd::parse_lpoptions(&t), OptionSource::Lpoptions),
+        _ => (Ppd::default(), OptionSource::None),
+    }
+}
+
+fn url_path(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Which driver option plays which part. Epson uses `EPIJ_*`; AirPrint queues
+/// use the standard CUPS names.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Roles {
+    pub media_type: Option<String>,
+    pub quality: Option<String>,
+    pub source: Option<String>,
+    /// Epson "Page Setup": Standard / Borderless / CD-DVD.
+    pub page_setup: Option<String>,
+    /// Epson's own paper-size option, kept in step with PageSize.
+    pub size_aux: Option<String>,
+}
+
+fn find_role(ppd: &Ppd, keys: &[&str], labels: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| ppd.option(k))
+        .or_else(|| {
+            ppd.options.iter().find(|o| {
+                let l = o.label.to_lowercase();
+                labels.iter().any(|w| l == *w)
+            })
+        })
+        .map(|o| o.key.clone())
+}
+
+pub fn roles(ppd: &Ppd) -> Roles {
+    Roles {
+        media_type: find_role(ppd, &["EPIJ_Medi", "MediaType", "media-type"], &["media type", "paper type", "type"]),
+        quality: find_role(ppd, &["EPIJ_Qual", "cupsPrintQuality", "print-quality", "OutputMode"], &["print quality", "quality"]),
+        source: find_role(ppd, &["EPIJ_FdSo", "InputSlot", "media-source"], &["paper source", "source"]),
+        page_setup: find_role(ppd, &["EPIJ_PSrc"], &["page setup"]),
+        size_aux: find_role(ppd, &["EPIJ_Size"], &[]),
+    }
+}
+
+/// How each of our paper sizes is supported by this printer.
+#[derive(Clone, Debug, Serialize)]
+pub struct PaperSupport {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub photo: bool,
+    pub supported: bool,
+    pub borderless: bool,
+    pub margin_mm: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PrinterDetails {
+    pub name: String,
+    pub nickname: String,
+    pub source: OptionSource,
+    pub options: Vec<PpdOption>,
+    pub sizes: Vec<PageSize>,
+    pub roles: Roles,
+    pub papers: Vec<PaperSupport>,
+    pub disc: bool,
+    pub disc_page_mm: Option<[f32; 2]>,
+}
+
+pub fn details(name: &str, ppd: &Ppd, source: OptionSource) -> PrinterDetails {
+    let roles = roles(ppd);
+    let no_sizes = ppd.sizes.is_empty();
+    let has_setup = |pred: fn(&str) -> bool| {
+        roles
+            .page_setup
+            .as_ref()
+            .and_then(|k| ppd.option(k))
+            .is_some_and(|o| o.choices.iter().any(|c| pred(&c.label)))
+    };
+    let papers = paper::PAPERS
+        .iter()
+        .map(|p| {
+            let std_size = pick_size(ppd, p, false);
+            let bl = pick_size(ppd, p, true).filter(|s| s.is_borderless());
+            PaperSupport {
+                id: p.id,
+                name: p.name,
+                photo: p.photo,
+                supported: no_sizes || std_size.is_some(),
+                borderless: no_sizes || bl.is_some() || (std_size.is_some() && has_setup(paper::is_borderless_label)),
+                margin_mm: std_size.filter(|s| !s.is_borderless()).map_or(3.0, |s| s.max_margin_mm()),
+            }
+        })
+        .collect();
+    let disc_size = disc_size(ppd);
+    PrinterDetails {
+        name: name.to_string(),
+        nickname: ppd.nickname.clone(),
+        source,
+        options: ppd.options.clone(),
+        sizes: ppd.sizes.clone(),
+        disc: disc_size.is_some() || has_setup(paper::is_disc_label),
+        disc_page_mm: disc_size.map(|s| [s.w_mm, s.h_mm]),
+        roles,
+        papers,
+    }
+}
+
+fn same_size(s: &PageSize, p: &Paper) -> bool {
+    let close = |a: f32, b: f32| (a - b).abs() < 2.0;
+    (close(s.w_mm, p.w_mm) && close(s.h_mm, p.h_mm)) || (close(s.w_mm, p.h_mm) && close(s.h_mm, p.w_mm))
+}
+
+/// Best driver page size for a paper; prefers the borderless variant when asked.
+fn pick_size<'a>(ppd: &'a Ppd, p: &Paper, borderless: bool) -> Option<&'a PageSize> {
+    let matches: Vec<&PageSize> = ppd
+        .sizes
+        .iter()
+        .filter(|s| same_size(s, p) && !paper::is_disc_label(&s.label) && !paper::is_disc_label(&s.key))
+        .collect();
+    matches
+        .iter()
+        .find(|s| s.is_borderless() == borderless)
+        .or_else(|| matches.first())
+        .copied()
+}
+
+fn disc_size(ppd: &Ppd) -> Option<&PageSize> {
+    ppd.sizes
+        .iter()
+        .find(|s| paper::is_disc_label(&s.label) || paper::is_disc_label(&s.key))
+        .or_else(|| {
+            ppd.sizes.iter().find(|s| (s.w_mm - s.h_mm).abs() < 1.0 && (115.0..=130.0).contains(&s.w_mm))
+        })
+}
+
+fn choose(opt: &PpdOption, pred: impl Fn(&str) -> bool) -> Option<String> {
+    opt.choices.iter().find(|c| pred(&c.label) || pred(&c.key)).map(|c| c.key.clone())
+}
+
+/// The exact `-o key=value` options for a job.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Plan {
+    pub options: BTreeMap<String, String>,
+    /// Driver page size used (also preselected in the macOS print dialog).
+    pub page_size: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Starts from the user's choices and sets everything the document dictates
+/// (paper size, borderless, CD/DVD tray) so the two can't disagree.
+pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>) -> Plan {
+    let mut plan = Plan::default();
+    let opts = &mut plan.options;
+    for (k, v) in user {
+        if ppd.option(k).is_some_and(|o| o.choice(v).is_some()) {
+            opts.insert(k.clone(), v.clone());
+        }
+    }
+    let roles = roles(ppd);
+    let opt = |k: &Option<String>| k.as_ref().and_then(|k| ppd.option(k));
+    let disc = doc.mode == Mode::Disc;
+    let borderless = !disc && doc.layout.is_borderless();
+    let paper = paper::find(&doc.paper);
+
+    // Page size.
+    let size = if disc {
+        disc_size(ppd)
+    } else {
+        paper.and_then(|p| pick_size(ppd, p, borderless))
+    };
+    match size {
+        Some(s) => {
+            plan.page_size = Some(s.key.clone());
+            opts.insert("PageSize".into(), s.key.clone());
+            if ppd.option("PageRegion").is_some_and(|o| o.choice(&s.key).is_some()) {
+                opts.insert("PageRegion".into(), s.key.clone());
+            }
+        }
+        None if ppd.sizes.is_empty() => {
+            // No size list (AirPrint via lpoptions, or no driver): let CUPS map a custom size.
+            let (w, h) = crate::layout::page_size(doc).unwrap_or((101.6, 152.4));
+            opts.insert("media".into(), format!("Custom.{:.1}x{:.1}mm", w, h));
+        }
+        None => plan.warnings.push(if disc {
+            "This printer's driver doesn't list a CD/DVD page size.".into()
+        } else {
+            format!("This printer's driver doesn't list {}.", paper.map_or(doc.paper.as_str(), |p| p.name))
+        }),
+    }
+
+    // Epson "Page Setup": Standard / Borderless / CD-DVD.
+    if let Some(o) = opt(&roles.page_setup) {
+        let pick = if disc {
+            choose(o, paper::is_disc_label)
+        } else if borderless {
+            choose(o, paper::is_borderless_label)
+        } else {
+            choose(o, |l| !paper::is_borderless_label(l) && !paper::is_disc_label(l))
+        };
+        if let Some(v) = pick {
+            opts.insert(o.key.clone(), v);
+        } else if borderless {
+            plan.warnings.push("This printer doesn't offer borderless printing.".into());
+        }
+    }
+
+    // Epson's duplicate paper-size option.
+    if let Some(o) = opt(&roles.size_aux) {
+        let pick = if disc {
+            choose(o, |l| paper::is_disc_label(l) || paper::label_has(&paper::normalize(l), "12x12"))
+        } else {
+            paper.and_then(|p| choose(o, |l| p.aliases.iter().any(|a| paper::label_has(&paper::normalize(l), a))))
+        };
+        if let Some(v) = pick {
+            opts.insert(o.key.clone(), v);
+        }
+    }
+
+    // Paper source and media type follow the CD/DVD tray.
+    if let Some(o) = opt(&roles.source) {
+        let current = opts.get(&o.key).cloned().unwrap_or_else(|| o.default.clone());
+        let is_disc_choice = |k: &str| o.choice(k).is_some_and(|c| paper::is_disc_label(&c.label) || paper::is_disc_label(&c.key));
+        if disc {
+            if let Some(v) = choose(o, paper::is_disc_label) {
+                opts.insert(o.key.clone(), v);
+            }
+        } else if is_disc_choice(&current) {
+            if let Some(c) = o.choices.iter().find(|c| !is_disc_choice(&c.key)) {
+                opts.insert(o.key.clone(), c.key.clone());
+            }
+        }
+    }
+    if let Some(o) = opt(&roles.media_type) {
+        let current = opts.get(&o.key).cloned().unwrap_or_else(|| o.default.clone());
+        let current_is_disc = o.choice(&current).is_some_and(|c| paper::is_disc_label(&c.label));
+        if disc && !current_is_disc {
+            if let Some(v) = choose(o, paper::is_disc_label) {
+                opts.insert(o.key.clone(), v);
+            }
+        } else if !disc && current_is_disc {
+            opts.insert(o.key.clone(), o.default.clone());
+        }
+    }
+    plan
+}
+
+/// Sends a PDF to the queue; returns the CUPS job id (e.g. `EPSON_L8050_Series-42`).
+pub fn submit(printer: &str, file: &Path, title: &str, copies: u32, options: &BTreeMap<String, String>) -> Result<String, String> {
+    let copies = copies.clamp(1, 99).to_string();
+    let file = file.to_string_lossy();
+    let pairs: Vec<String> = options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut args: Vec<&str> = vec!["-d", printer, "-n", &copies, "-t", title];
+    for p in &pairs {
+        args.push("-o");
+        args.push(p);
+    }
+    args.push(&file);
+    let out = run("lp", &args)?;
+    // "request id is EPSON_L8050_Series-42 (1 file(s))"
+    out.split("request id is ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .map(str::to_string)
+        .ok_or_else(|| format!("Unexpected reply from lp: {}", out.trim()))
+}
+
+/// Whether the job is still queued or printing.
+pub fn job_active(printer: &str, job_id: &str) -> bool {
+    run("lpstat", &["-o", printer])
+        .map(|t| t.lines().any(|l| l.split_whitespace().next() == Some(job_id)))
+        .unwrap_or(false)
+}
+
+/// Everything useful for debugging a printer setup, as plain text.
+pub fn diagnostics(printer: &str) -> String {
+    let mut out = String::new();
+    let mut section = |title: &str, body: String| {
+        out.push_str(&format!("## {title}\n{}\n\n", body.trim_end()));
+    };
+    section("lpstat -l -p", run("lpstat", &["-l", "-p", printer]).unwrap_or_else(|e| e));
+    section("lpoptions -l", run("lpoptions", &["-p", printer, "-l"]).unwrap_or_else(|e| e));
+    let (ppd, source) = load_ppd(printer);
+    let mut s = format!("source: {source:?}\nnickname: {}\n", ppd.nickname);
+    for o in &ppd.options {
+        s.push_str(&format!("{} / {} [{}] default={}\n", o.key, o.label, o.group, o.default));
+        for c in &o.choices {
+            s.push_str(&format!("    {} = {}\n", c.key, c.label));
+        }
+    }
+    for z in &ppd.sizes {
+        s.push_str(&format!(
+            "size {} / {}: {:.1} x {:.1} mm, margins {:?}\n",
+            z.key, z.label, z.w_mm, z.h_mm, z.margins_mm
+        ));
+    }
+    section("Parsed driver options", s);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Layout;
+    use crate::ppd::SAMPLE_EPSON;
+
+    fn epson() -> Ppd {
+        ppd::parse(SAMPLE_EPSON)
+    }
+
+    #[test]
+    fn lpstat_parsing() {
+        let text = "printer EPSON_L8050_Series is idle.  enabled since Mon Oct 20 10:00:00 2026\n\tForm mounted:\n\tDescription: EPSON L8050 Series\n\tInterface: /private/etc/cups/ppd/EPSON_L8050_Series.ppd\nprinter Office disabled since Mon -\n\tDescription: \n";
+        let ps = parse_lpstat(text, Some("EPSON_L8050_Series"));
+        assert_eq!(ps.len(), 2);
+        assert_eq!(ps[0].description, "EPSON L8050 Series");
+        assert!(ps[0].is_default);
+        assert_eq!(ps[0].ppd_path.as_deref(), Some("/private/etc/cups/ppd/EPSON_L8050_Series.ppd"));
+        assert_eq!(ps[1].state, "disabled");
+        assert_eq!(ps[1].description, "Office");
+    }
+
+    #[test]
+    fn roles_found() {
+        let r = roles(&epson());
+        assert_eq!(r.media_type.as_deref(), Some("EPIJ_Medi"));
+        assert_eq!(r.quality.as_deref(), Some("EPIJ_Qual"));
+        assert_eq!(r.source.as_deref(), Some("EPIJ_FdSo"));
+        assert_eq!(r.page_setup.as_deref(), Some("EPIJ_PSrc"));
+        assert_eq!(r.size_aux.as_deref(), Some("EPIJ_Size"));
+    }
+
+    #[test]
+    fn borderless_4x6_plan() {
+        let doc = Doc { paper: "4x6".into(), layout: Layout::Borderless, ..Default::default() };
+        let mut user = BTreeMap::new();
+        user.insert("EPIJ_Medi".to_string(), "92".to_string());
+        user.insert("EPIJ_Qual".to_string(), "307".to_string());
+        user.insert("Bogus".to_string(), "1".to_string());
+        let p = plan(&epson(), &doc, &user);
+        assert_eq!(p.options.get("PageSize").map(String::as_str), Some("EPKG.NMgn"));
+        assert_eq!(p.options.get("EPIJ_PSrc").map(String::as_str), Some("3"));
+        assert_eq!(p.options.get("EPIJ_Size").map(String::as_str), Some("74"));
+        assert_eq!(p.options.get("EPIJ_Medi").map(String::as_str), Some("92"));
+        assert_eq!(p.options.get("EPIJ_Qual").map(String::as_str), Some("307"));
+        assert!(!p.options.contains_key("Bogus"));
+        assert!(p.warnings.is_empty());
+    }
+
+    #[test]
+    fn bordered_a4_plan() {
+        let doc = Doc { paper: "a4".into(), layout: Layout::Four, ..Default::default() };
+        let p = plan(&epson(), &doc, &BTreeMap::new());
+        assert_eq!(p.options.get("PageSize").map(String::as_str), Some("A4"));
+        assert_eq!(p.options.get("PageRegion").map(String::as_str), Some("A4"));
+        assert_eq!(p.options.get("EPIJ_PSrc").map(String::as_str), Some("2"));
+        assert_eq!(p.options.get("EPIJ_Size").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn disc_plan_switches_tray_and_back() {
+        let doc = Doc { mode: Mode::Disc, ..Default::default() };
+        let p = plan(&epson(), &doc, &BTreeMap::new());
+        assert_eq!(p.options.get("PageSize").map(String::as_str), Some("EPCD"));
+        assert_eq!(p.options.get("EPIJ_PSrc").map(String::as_str), Some("25"));
+        assert_eq!(p.options.get("EPIJ_FdSo").map(String::as_str), Some("2"));
+        assert_eq!(p.options.get("EPIJ_Medi").map(String::as_str), Some("93"));
+        assert_eq!(p.options.get("EPIJ_Size").map(String::as_str), Some("43"));
+
+        // Back to photos with stale disc choices remembered: they get reset.
+        let photos = Doc::default();
+        let p2 = plan(&epson(), &photos, &p.options);
+        assert_eq!(p2.options.get("EPIJ_FdSo").map(String::as_str), Some("11"));
+        assert_eq!(p2.options.get("EPIJ_Medi").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn details_for_epson() {
+        let d = details("EPSON_L8050_Series", &epson(), OptionSource::Ppd);
+        assert!(d.disc);
+        let a4 = d.papers.iter().find(|p| p.id == "a4").unwrap();
+        assert!(a4.supported && a4.borderless);
+        assert!((a4.margin_mm - 3.0).abs() < 0.1);
+        let letter = d.papers.iter().find(|p| p.id == "letter").unwrap();
+        assert!(!letter.supported);
+        let d5x7 = d.papers.iter().find(|p| p.id == "5x7").unwrap();
+        assert!(!d5x7.supported, "only sizes with a PageSize entry count");
+    }
+
+    #[test]
+    fn no_driver_info_means_custom_media() {
+        let p = plan(&Ppd::default(), &Doc::default(), &BTreeMap::new());
+        assert_eq!(p.options.get("media").map(String::as_str), Some("Custom.101.6x152.4mm"));
+    }
+}
