@@ -5,6 +5,7 @@ use crate::heal::healed;
 use crate::imaging::{self, SourceImage};
 use crate::layout;
 use crate::model::{Doc, Mode, Photo, Spot};
+use crate::paper::DISC_MM;
 use crate::pdf::{self, PdfPage, Pixels};
 use crate::render::{self, RenderOptions};
 use crate::text::Fonts;
@@ -33,20 +34,43 @@ pub enum Target {
     },
 }
 
-/// A page larger than the paper, for drivers that enlarge borderless pages so the ink
-/// reaches past the edges: with the paper drawn smaller to match, sizes come out exact.
-/// All in pixels; `x` and `y` are where the paper's top left corner lies.
+impl Target {
+    /// Width and height of the finished pages, in mm.
+    pub fn page_mm(&self, doc: &Doc) -> Result<(f32, f32), String> {
+        match self {
+            Target::File => layout::page_size(doc),
+            Target::Printer { mount: Some(m), .. } => Ok(m.page_mm),
+            Target::Printer { .. } => layout::paper_size(doc),
+        }
+    }
+}
+
+/// A page larger than what's printed on it. Drivers enlarge borderless pages so the ink reaches
+/// past the edges: with the paper drawn smaller to match, sizes come out exact and nothing is
+/// cut off. And discs lie somewhere on the page the driver has for their tray.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Mount {
+    /// Where the top left corner of the paper or the disc lies, in pixels.
     pub x: u32,
     pub y: u32,
+    /// The whole page, in pixels.
     pub w: u32,
     pub h: u32,
+    /// What the driver takes for the size of the page.
+    pub page_mm: (f32, f32),
 }
 
 impl Mount {
-    /// The surroundings repeat the paper's outermost pixels, so a sheet that is fed a
-    /// fraction of a millimetre off doesn't get a white line along its edge.
+    /// A page of the disc tray, with the middle of the disc at `centre` (mm from the top left).
+    pub fn for_disc(page_mm: (f32, f32), centre: (f32, f32), dpi: f32) -> Self {
+        let px = |mm: f32| (mm / 25.4 * dpi).round().max(0.0) as u32;
+        let corner = |c: f32| px(c - DISC_MM / 2.0);
+        Mount { x: corner(centre.0), y: corner(centre.1), w: px(page_mm.0), h: px(page_mm.1), page_mm }
+    }
+
+    /// The surroundings repeat the outermost pixels. Around a disc those are white; next to a
+    /// photo they make sure that a sheet that's fed a fraction of a millimetre off doesn't get a
+    /// white line along its edge.
     fn apply(&self, paper: &RgbImage) -> RgbImage {
         let (pw, ph) = paper.dimensions();
         RgbImage::from_fn(self.w, self.h, |x, y| {
@@ -59,7 +83,7 @@ pub fn build_pdf(doc: &Doc, fonts: &mut Fonts, dpi: f32, target: &Target) -> Res
     if doc.mode == Mode::Photos && layout::print_count(doc) == 0 {
         return Err("Add at least one photo (with copies > 0) first.".into());
     }
-    let (w_mm, h_mm) = if matches!(target, Target::File) { layout::page_size(doc)? } else { layout::paper_size(doc)? };
+    let (w_mm, h_mm) = target.page_mm(doc)?;
     let to_pt = |mm: f32| mm / 25.4 * 72.0;
 
     // Copies of the same photo sit next to each other, so remembering the last
@@ -111,25 +135,36 @@ pub fn build_pdf(doc: &Doc, fonts: &mut Fonts, dpi: f32, target: &Target) -> Res
     Ok(pdf::write_pdf(&pages, Some(space.icc())))
 }
 
-/// Paper size in points (for the native print dialog).
-pub fn paper_size_pt(doc: &Doc) -> Result<(f64, f64), String> {
-    let (w, h) = layout::paper_size(doc)?;
-    Ok((w as f64 / 25.4 * 72.0, h as f64 / 25.4 * 72.0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Layout, Photo, Placement};
+    use crate::model::{Disc, Layout, Photo, Placement};
     use image::Rgb;
 
     #[test]
     fn mounting_keeps_the_paper_and_continues_its_edges() {
         let paper = RgbImage::from_fn(10, 20, |x, y| Rgb([x as u8, y as u8, 0]));
-        let page = Mount { x: 2, y: 1, w: 15, h: 24 }.apply(&paper);
+        let page = Mount { x: 2, y: 1, w: 15, h: 24, page_mm: (1.0, 2.0) }.apply(&paper);
         assert_eq!(page.dimensions(), (15, 24));
         assert_eq!(page.get_pixel(2 + 4, 1 + 7).0, [4, 7, 0]);
         assert_eq!((page.get_pixel(0, 0).0, page.get_pixel(14, 23).0), ([0, 0, 0], [9, 19, 0]));
+    }
+
+    #[test]
+    fn discs_go_where_the_tray_holds_them() {
+        let doc = Doc { mode: Mode::Disc, disc: Disc { background: "#000000".into(), ..Default::default() }, ..Default::default() };
+        let mount = Mount::for_disc((210.0, 297.0), (75.0, 67.5), 50.8);
+        assert_eq!((mount.x, mount.y, mount.w, mount.h), (30, 15, 420, 594), "2 pixels per mm");
+        let r = render::render_page(&doc, 0, &RenderOptions { dpi: 50.8, preview: false, hq: false }, &mut |_| Err("no photo".into()), &mut Fonts::default()).unwrap();
+        let page = mount.apply(&Output::Space(Space::AdobeRgb).finish(&r.image, 0.0));
+        let black: Vec<(f32, f32)> = page.enumerate_pixels().filter(|(_, _, p)| p[1] < 128).map(|(x, y, _)| ((x as f32 + 0.5) / 2.0, (y as f32 + 0.5) / 2.0)).collect();
+        let far = |x: f32, y: f32| ((x - 75.0).powi(2) + (y - 67.5).powi(2)).sqrt();
+        assert!(black.iter().all(|&(x, y)| (21.0..58.5).contains(&far(x, y))), "ink only on the disc's printable ring");
+        assert!(black.len() > 30_000);
+        // The PDF has the tray's size, and one that's saved the disc's.
+        let size = |target: Target| target.page_mm(&doc).unwrap();
+        assert_eq!(size(Target::Printer { mount: Some(mount), output: Output::Space(Space::AdobeRgb), lighter: 0.0 }), (210.0, 297.0));
+        assert_eq!(size(Target::File), (120.0, 120.0));
     }
 
     #[test]

@@ -46,6 +46,7 @@ const adjustOf = () => selPhoto()?.adjust;
 
 function openEditor() {
   if (!selPhoto()) { toast(S.doc.mode === 'disc' ? 'Put a photo on the disc first.' : 'Add a photo first.', 'info'); return; }
+  if (!opened(selPhoto())) { toast(whyNot(selPhoto()), 'warn', 6000); return; }
   S.editing = true;
   openPhoto();
 }
@@ -382,7 +383,9 @@ function editKey(e, typing) {
   else if (k === '[' || k === ']') { ed.size = clamp(ed.size + (k === ']' ? 4 : -4), 1, 100); syncSpots(); }
   else if (k.toLowerCase() === 'z') zoomTo(ed.zoom ? 0 : FULL());
   else if (S.doc.mode === 'photos' && (k === 'ArrowLeft' || k === 'ArrowRight')) {
-    const i = S.sel + (k === 'ArrowRight' ? 1 : -1);
+    const step = k === 'ArrowRight' ? 1 : -1;
+    let i = S.sel + step;
+    while (S.doc.photos[i] && !opened(S.doc.photos[i])) i += step;
     if (S.doc.photos[i]) selectPhoto(i);
   } else return false;
   e.preventDefault();
@@ -646,7 +649,7 @@ function syncTune(el) {
 /** Refreshes the library's picture of an edited photo. */
 async function updateLook(photo) {
   const { path, adjust } = photo, key = JSON.stringify(adjust);
-  if (!S.meta[path] || S.looks[path]?.key === key) return;
+  if (!opened(photo) || S.looks[path]?.key === key) return;
   if (!isEdited(adjust)) {
     if (S.looks[path]) { delete S.looks[path]; renderLibrary(); }
     return;

@@ -157,7 +157,7 @@ function aspectOf(photo) {
 
 /** Width / height of the whole photo, the way round this print shows it. */
 const shapeOf = p => (p.rotation % 180 ? 1 / aspectOf(S.doc.photos[p.photo]) : aspectOf(S.doc.photos[p.photo]));
-const isCropped = p => Math.abs(p.w / p.h / shapeOf(p) - 1) > 0.01 || p.zoom > 1.005;
+const isCropped = p => opened(S.doc.photos[p.photo]) && (Math.abs(p.w / p.h / shapeOf(p) - 1) > 0.01 || p.zoom > 1.005);
 
 /**
  * Brings the prints in line with the photos, their copies and the paper; Rust finds free spots.

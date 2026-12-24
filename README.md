@@ -15,9 +15,10 @@ Written in Rust with Tauri. It compiles to `arm64` machine code, so it **runs wi
 | **Photo editor** | Exposure, contrast, highlights, shadows, whites, blacks, white balance with a dropper, vibrance, saturation, tone curves, colour mixer, colour grading, fade, clarity, texture, dehaze, vignette, grain, blur, sharpness, spot removal, one-click looks. The photo files never change |
 | **Matching colours** | Prints with the maker's measured profile for the paper, and shows on screen how the print will look |
 | **CD/DVD labels** | Outer and inner printable diameter (114–120 / 18–46 mm), background photo or colour, text along the top or bottom arc, or straight |
-| **Printer** | Paper type, quality and every other driver setting, shown with Epson's own names |
-| **Quality** | Renders at the resolution the driver's print mode works from (720 dpi for photo papers), keeps every colour of iPhone and Adobe RGB photos, sends pages without lossy compression, opens HEIC |
-| **Other** | Undo and redo, low-resolution warnings, "Save as PDF…", remembers your last session, light and dark mode |
+| **Printer** | Paper type, quality and every other driver setting, shown with Epson's own names. Shows whether the printer is on, follows each print and can cancel it |
+| **Quality** | Renders at the resolution the driver's print mode works from (720 dpi for photo papers), keeps every colour of iPhone and Adobe RGB photos, sends pages without lossy compression |
+| **Files** | JPEG, PNG, HEIC, TIFF, WebP, BMP, GIF, and RAW from the cameras macOS knows (Sony ARW, Nikon NEF, Canon CR2 and CR3, DNG and others) |
+| **Other** | Undo and redo, warnings before printing, "Save as PDF…", remembers your last session, light and dark mode |
 
 ## Build it on your Mac
 
@@ -53,7 +54,8 @@ macOS 28 isn't out yet, so none of this could be tried on it. The AirPrint route
 
 ## Using it
 
-- **Add photos:** use ⌘O, drag them in from Finder, or drop a whole folder. To use pictures from the Photos app, export or drag them to a folder first.
+- **Add photos:** use ⌘O, drag them in from Finder, or drop a whole folder. To use pictures from the Photos app, export or drag them to a folder first. macOS develops RAW files with its standard settings; if a folder has a photo both as RAW and as JPEG, only the JPEG is added.
+- **Missing photos:** if a photo was moved or renamed, or its disk isn't connected, it keeps its place and its edits and is marked **Missing**. It comes back by itself when the disk does. Otherwise select it and click **Find photo…**; others from the same folder are found along with it.
 - **Photos mode:** choose a layout and paper size, then click a photo to change its copies, crop or colour. Set copies to 0 to keep a photo in the library without printing it.
 - **Free layout:** drag photos to move them, their corners to resize and the round handle to turn. For exact numbers, use **Size & position** on the right. Without **Keep proportions**, width and height are independent and the photo is cropped to fit.
   - Edges snap to the margins, the page's centre and other photos. Hold ⌘ to prevent that.
@@ -67,7 +69,9 @@ macOS 28 isn't out yet, so none of this could be tried on it. The AirPrint route
   - The squares in the corners of the histogram mark areas without any detail: blue for solid black, red for bare white.
 - **Colours that match the screen:** see below.
 - **CD / DVD mode:** click a photo in the library to put it on the disc, then add text. The coloured ring is the printable area. Measure your discs; most are 116 / 43 mm.
-- **Print** (⌘P) sends the job straight to the printer with the settings shown.
+- **Paper type** is remembered for each paper size. A size you haven't used yet takes over the type you're using.
+- **Print** (⌘P) first shows the paper, the settings and the number of sheets, and warns about blurred or missing photos and a printer that's off. Nothing is sent until you confirm.
+- The dot at the top is green while the printer answers. During a print it says what it's waiting for, and **Cancel print** stops it.
 - **System Dialog…** (⇧⌘P) opens the standard macOS print panel with the Epson driver's own settings. Use it if a setting doesn't seem to take effect with **Print**.
 - **All driver settings → Printer diagnostics…** shows what the driver reports. Copy it if something doesn't match your printer.
 
@@ -94,10 +98,12 @@ Epson supplies one measured profile for all its glossy papers and one for matte 
    layout.rs  where each print goes, in mm
    render.rs  photo layouts + disc rendering ─┐  same code for preview (screen DPI)
    text.rs    curved text from system fonts   ┘  and print (360 or 720 dpi)
+   session.rs what the UI can ask for; the app and the UI tests both use it
+   job.rs     turns the sheets into a print job
    paper_profile.rs  Epson's measured colours for a paper
    pdf.rs     page-exact PDF without lossy compression
    ppd.rs     reads the driver's PPD: Epson's numeric option codes → readable names
-   cups.rs    maps paper/borderless/CD tray onto those options, runs `lp`
+   cups.rs    maps paper/borderless/CD tray onto those options, runs `lp`, follows the job
    epson.rs   resolution, quality and colour settings the Epson driver needs
         │
         ▼
@@ -129,7 +135,9 @@ For **Match screen** the page carries ink values that are labelled Adobe RGB, so
 
 ### How sizes stay exact
 
-Pages with margins are printed 1:1. Borderless pages aren't: so that ink reaches past the paper's edge, the driver enlarges them by 3 to 7 %, depending on the paper, and prints them 0.6 to 0.8 mm low. In the free layout Lustre cancels both by drawing the page onto a slightly larger one (`borderless_mount` in `epson.rs`). Measured in the data the driver sends to the printer, prints are within 0.1 mm of the size asked. Their position on the paper also depends on how straight it feeds.
+Pages with margins are printed 1:1. Borderless pages aren't: so that ink reaches past the paper's edge, the driver enlarges them by 3 to 7 %, depending on the paper, and prints them 0.6 to 0.8 mm low. A photo would lose 3 mm at the sides and up to 5 mm at the bottom that way. Lustre cancels both by drawing the page onto a slightly larger one (`borderless_mount` in `epson.rs`), so what the preview shows is what lands on the paper. Measured in the data the driver sends to the printer, prints are within 0.1 mm of the size asked. Their position on the paper also depends on how straight it feeds.
+
+The driver's page for discs is as large as A4, with the disc's centre 74.9 mm from the left and 67.5 mm from the top. The driver lets no ink through anywhere else, and Epson Photo+ uses the same place.
 
 The driver has no borderless A5 or A6. Asked for one, it silently lowers the quality, so Lustre keeps a white border there and says so.
 
@@ -141,14 +149,29 @@ With AirPrint, the printer itself decides how much it enlarges borderless pages.
 core/      Rust engine: colour, editing, layout, rendering, PDF, PPD parsing, CUPS (no UI, testable anywhere)
 app/       Tauri shell: commands for the UI, and the native print panel (src/macos.rs)
 ui/        index.html, styles.css, app.js, free.js (the free layout), edit.js (the photo editor); no build step. dev-mock.js is browser-only
+tests/     drives the interface, compares it with the app's commands, starts the built app
 build-mac.sh
 .github/workflows/build-macos.yml   optional CI build on GitHub's Apple Silicon runners
 ```
 
+## Tests
+
+`bash tests/run.sh` runs everything in about two minutes. None of it prints: jobs go through macOS's and Epson's own print filters into files.
+
+| | |
+|---|---|
+| `cargo test -p lustre-core --lib` | The engine by itself. Runs on any OS |
+| `cargo test --release -p lustre-core --test epson_driver` | What Epson's driver tells the printer: paper, quality and colours of every print mode, exact sizes and places, borderless edges, disc labels |
+| `cargo test --release -p lustre-core --test colorsync` | Colours against Apple's ColorSync |
+| `tests/ui/run.py` | The interface with the app's real code, in a WebKit window off the screen. Add a word to run only some: `tests/ui/run.py printing` |
+| `tests/commands.py` | That the interface and the app agree on their commands |
+| `bash tests/app.sh` | Starts the built app with settings of its own |
+
+The driver and interface tests need the L8050 to be set up with Epson's driver, but not switched on. Pictures and logs go to `target/ui-tests/`.
+
 ## Development
 
 ```bash
-cargo test -p lustre-core                                       # runs on any OS
 cargo run --release -p lustre-core --example render_demo -- out # sample pages as PNG + PDF
 cargo tauri dev                                                 # run the app with live UI reload
 ```

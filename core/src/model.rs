@@ -316,8 +316,6 @@ pub struct Doc {
     /// Smallest margin the printer can do on this paper (bordered layouts).
     pub margin_mm: f32,
     pub disc: Disc,
-    /// CD/DVD page size reported by the printer driver; 120 × 120 mm otherwise.
-    pub disc_page_mm: Option<[f32; 2]>,
 }
 
 impl Default for Doc {
@@ -332,7 +330,6 @@ impl Default for Doc {
             placements: Vec::new(),
             margin_mm: 3.0,
             disc: Disc::default(),
-            disc_page_mm: None,
         }
     }
 }

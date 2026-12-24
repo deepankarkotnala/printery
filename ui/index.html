@@ -17,7 +17,8 @@
         <button type="button" data-mode="disc" role="tab">CD / DVD</button>
       </div>
       <div class="right" data-tauri-drag-region>
-        <span class="pill" id="printerPill" title="Printer"><span class="dot"></span><span class="name">Looking for printers…</span></span>
+        <span class="pill" id="printerPill"><span class="dot"></span><span class="name">Looking for printers…</span></span>
+        <button type="button" class="btn small" id="cancelBtn" hidden>Cancel</button>
       </div>
     </header>
 
@@ -97,7 +98,7 @@
             <b id="jobCopies">1</b>
             <button type="button" data-action="job-copies" data-delta="1" aria-label="More copies">+</button>
           </div>
-          <button type="button" class="btn primary" id="printBtn">Print</button>
+          <button type="button" class="btn primary" id="printBtn">Print…</button>
         </div>
         <div class="alt">
           <button type="button" class="btn ghost small" id="dialogBtn" title="Open the macOS print dialog with every driver setting (⇧⌘P)">System Dialog…</button>
@@ -109,6 +110,13 @@
 
   <div class="drop-overlay" id="dropOverlay" hidden>Drop to add photos</div>
   <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <dialog id="printDialog" class="ask">
+    <h3 id="askTitle"></h3>
+    <dl id="askList"></dl>
+    <div id="askNotes"></div>
+    <footer><button type="button" class="btn" data-close>Cancel</button><button type="button" class="btn primary" id="askPrint" autofocus>Print</button></footer>
+  </dialog>
 
   <dialog id="diagDialog">
     <header><h3>Printer diagnostics</h3><button type="button" class="icon-btn" data-close aria-label="Close">✕</button></header>

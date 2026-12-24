@@ -14,7 +14,7 @@
 
   const choices = list => list.map(([key, label]) => ({ key, label }));
   const DETAILS = {
-    name: 'EPSON_L8050_Series', nickname: 'EPSON L8050 Series', source: 'ppd', sizes: [], disc: true, disc_page_mm: [120, 120],
+    name: 'EPSON_L8050_Series', nickname: 'EPSON L8050 Series', source: 'ppd', sizes: [], disc: true,
     roles: { media_type: 'EPIJ_Medi', quality: 'EPIJ_Qual', source: 'EPIJ_FdSo', page_setup: 'EPIJ_PSrc', size_aux: 'EPIJ_Size' },
     papers: PAPERS,
     managed: ['PageSize', 'PageRegion', 'EPIJ_PSrc', 'EPIJ_Size'],
@@ -206,6 +206,7 @@
   const demo = new URLSearchParams(location.search).has('demo');
   const mode = new URLSearchParams(location.search).get('mode') || 'photos';
 
+  let sent = 0; // when the last make-believe print began
   const handlers = {
     load_prefs: () => demo ? {
       doc: {
@@ -221,6 +222,7 @@
     papers: () => PAPERS,
     list_printers: () => [{ name: 'EPSON_L8050_Series', description: 'EPSON L8050 Series', is_default: true, state: 'idle' }],
     printer_details: () => DETAILS,
+    printer_on: () => true,
     plan_options: ({ doc, options, colors }) => {
       const disc = doc.mode === 'disc';
       const o = Object.assign({ PageSize: disc ? 'EPCD' : 'EPKG', EPIJ_PSrc: disc ? '25' : doc.layout === 'borderless' ? '3' : '2' }, options, disc ? { EPIJ_Medi: '26', EPIJ_FdSo: '2' } : {});
@@ -228,13 +230,15 @@
       const available = DETAILS.qualities[o.EPIJ_Medi ?? '0'];
       if (!available.includes(o.EPIJ_Qual ?? '303')) o.EPIJ_Qual = available.at(-1);
       const profile = !disc && (o.EPIJ_Medi ?? '0') !== '0' ? '/mock/Photo Glossy.icc' : null;
-      return { options: o, page_size: 'EPKG', colors: profile ? colors : 'printer', profile, warnings: [] };
+      return { options: o, page_size: 'EPKG', borderless: doc.layout === 'borderless', colors: profile ? colors : 'printer', profile, warnings: [] };
     },
     load_photos: ({ paths }) => paths.map(path => {
       DIMS[path] = DIMS[path] || [4032, 3024];
       return { path, name: path.split('/').pop(), width: 4032, height: 3024, thumb: thumb(path), error: null };
     }),
     pick_photos: () => demoPhotos.slice(0, 3),
+    find_photo: () => demoPhotos[0],
+    resolutions: ({ doc }) => printsOf(doc).map(p => [p.photo, p.photo === 3 ? 118 : 400]),
     arrange,
     render_preview: preview,
     edit_show: editShow,
@@ -242,8 +246,10 @@
     edit_neutral: () => [-12, 4],
     edit_cover: () => [0.12, 0.03],
     edited_thumb: ({ photo }) => thumb(photo.path, photo.adjust),
-    print_doc: () => ({ job_id: 'EPSON_L8050_Series-42', options: {}, warnings: [] }),
-    job_active: () => false,
+    print_doc: () => { sent = Date.now(); return { job_id: 'EPSON_L8050_Series-42', warnings: [] }; },
+    job_state: ({ job_id }) => ({ id: job_id, state: !sent ? 'cancelled' : Date.now() - sent < 8000 ? 'printing' : 'done', problem: null }),
+    open_jobs: () => [],
+    cancel_job: () => { sent = 0; },
     diagnostics: () => '(diagnostics are only available in the app)',
   };
 

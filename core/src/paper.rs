@@ -29,7 +29,7 @@ pub const PAPERS: &[Paper] = &[
 ];
 
 /// Page used for CD/DVD printing when the driver doesn't say otherwise.
-pub const DISC_PAGE_MM: f32 = 120.0;
+pub const DISC_MM: f32 = 120.0;
 
 pub fn find(id: &str) -> Option<&'static Paper> {
     PAPERS.iter().find(|p| p.id.eq_ignore_ascii_case(id))

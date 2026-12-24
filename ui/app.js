@@ -13,6 +13,7 @@ const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = se
 const same = (a, b) => a === b || (!!a && !!b && typeof a === 'object' && typeof b === 'object'
   && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => same(a[k], b[k])));
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const fileName = path => path.split(/[\\/]/).pop();
 
 const LAYOUTS = [
   { id: 'borderless', name: 'Borderless', grid: [1, 1], bleed: true },
@@ -74,7 +75,7 @@ const defaultDoc = () => ({
 
 const S = {
   doc: defaultDoc(),
-  meta: {},          // path -> { name, width, height, thumb }
+  meta: {},          // path -> { name, width, height, thumb }, or { name, error } if it can't be opened
   sel: -1,           // selected index in doc.photos
   item: -1,          // selected index in doc.placements (free layout)
   unit: 'cm',        // of the free layout's panel and rulers
@@ -95,7 +96,8 @@ const S = {
   copies: 1,
   plan: null,
   busy: false,
-  jobs: [],
+  on: null,          // whether the printer answers; null if there's no telling
+  jobs: [],          // prints on their way: { id, state, problem }
   advOpen: false,
 };
 
@@ -122,6 +124,12 @@ function keepPhotos(pass) {
   S.doc.placements = S.doc.placements.filter(p => now[p.photo] >= 0).map(p => ({ ...p, photo: now[p.photo] }));
 }
 
+/** Whether a photo's file could be read. One that couldn't keeps its place and its edits. */
+const opened = photo => !!S.meta[photo?.path]?.width;
+const whyNot = photo => S.meta[photo.path]?.error ?? `${fileName(photo.path)} can’t be opened.`;
+const everyPhoto = () => [...S.doc.photos, S.doc.disc.photo].filter(Boolean);
+const lostPhotos = () => everyPhoto().filter(p => !opened(p));
+
 const selPhoto = () => (S.doc.mode === 'disc' ? S.doc.disc.photo : S.doc.photos[S.sel]) || null;
 /** What zooming and cropping act on: one print in the free layout, otherwise the photo. */
 const selFrame = () => (isFree() ? selItem() : selPhoto());
@@ -132,6 +140,11 @@ const proofFile = () => (S.proof && S.plan?.colors === 'screen' ? S.plan.profile
 const targetPhoto = t => (t.kind === 'disc' ? S.doc.disc.photo : S.doc.photos[t.index]) || null;
 const currentPaper = () => S.papers.find(p => p.id === S.doc.paper);
 const opt = key => S.details?.options.find(o => o.key === key);
+/** What a printer setting is called that's part of the plan: `role` is 'media_type' or 'quality'. */
+const planned = role => {
+  const o = opt(S.details?.roles[role]), value = o && (S.plan?.options[o.key] ?? effectiveOptions()[o.key] ?? o.default);
+  return o?.choices.find(c => c.key === value)?.label ?? '';
+};
 const printerInfo = () => S.printers.find(p => p.name === S.printer);
 const slotCount = () => S.doc.photos.reduce((n, p) => n + (p.copies || 0), 0);
 const canPrint = () => !S.busy && (S.doc.mode === 'disc' || slotCount() > 0);
@@ -152,24 +165,67 @@ async function init() {
     S.panels = prefs.panels || {};
     S.colors = prefs.colors || 'screen';
     S.lighter = prefs.lighter || 0;
+    // Older versions only knew the paper type of each size, not the last one.
+    for (const mine of Object.values(S.userOpts)) {
+      mine['@media'] ??= mine[`@media:${S.doc.paper}`] ?? Object.entries(mine).find(([k]) => k.startsWith('@media:'))?.[1];
+    }
   }
   S.papers = await invoke('papers').catch(() => []);
   syncPageSize();
 
-  // Re-open last session's photos; drop any that moved or were deleted.
-  const paths = [...new Set([...S.doc.photos.map(p => p.path), S.doc.disc.photo?.path].filter(Boolean))];
-  if (paths.length) {
-    const metas = await invoke('load_photos', { paths }).catch(() => []);
-    metas.filter(m => !m.error).forEach(m => { S.meta[m.path] = m; });
-    keepPhotos(p => S.meta[p.path]);
-    if (S.doc.disc.photo && !S.meta[S.doc.disc.photo.path]) S.doc.disc.photo = null;
-  }
+  await readPhotos(everyPhoto());
+  const lost = new Set(lostPhotos().map(p => p.path)).size;
+  if (lost) toast(`${plural(lost, 'photo')} can’t be opened. ${lost === 1 ? 'It keeps its' : 'They keep their'} place and edits.`, 'warn', 8000);
   S.sel = S.doc.photos.length ? 0 : -1;
   renderAll();
   refresh();
   await loadPrinters();
   forget(); // undo starts here, not at the empty document
   for (const p of S.doc.photos) await updateLook(p);
+}
+
+/** Reads the photos' files, or tries again. True if that worked for any of them. */
+async function readPhotos(photos) {
+  const paths = [...new Set(photos.map(p => p.path))];
+  if (!paths.length) return false;
+  const metas = await invoke('load_photos', { paths }).catch(() => []);
+  metas.forEach(m => { S.meta[m.path] = m; });
+  return metas.some(m => !m.error);
+}
+
+/** Looks for the photos that couldn't be opened: their disk may be back. */
+async function retryLost() {
+  if (!lostPhotos().length || !await readPhotos(lostPhotos())) return;
+  S.doc.photos.forEach(updateLook);
+  renderAll();
+  if (!S.editing) schedulePreview();
+}
+
+/**
+ * Asks where a photo is now. If its folder was moved or renamed, or its disk has another name,
+ * that also tells where the other missing ones are.
+ */
+async function findPhoto() {
+  const photo = selPhoto(), old = photo?.path;
+  const path = old && await invoke('find_photo', { name: fileName(old) }).catch(e => { toast(String(e), 'error'); });
+  if (!path) return;
+  if (path !== old && everyPhoto().some(p => p.path === path)) { toast('That photo is already in the library.', 'warn'); return; }
+  const from = old.split('/'), to = path.split('/');
+  while (from.length && from.at(-1) === to.at(-1)) { from.pop(); to.pop(); }
+  const [was, is] = [`${from.join('/')}/`, `${to.join('/')}/`];
+  const moved = new Map([[old, path]]);
+  for (const p of lostPhotos()) if (p.path !== old && p.path.startsWith(was)) moved.set(p.path, is + p.path.slice(was.length));
+
+  const metas = await invoke('load_photos', { paths: [...moved.values()] }).catch(() => []);
+  const found = new Set(metas.filter(m => !m.error).map(m => m.path));
+  if (!found.has(path)) { toast(metas[0]?.error ?? `${fileName(path)} can’t be opened.`, 'error', 7000); return; }
+  remember();
+  metas.forEach(m => { if (found.has(m.path)) S.meta[m.path] = m; });
+  everyPhoto().forEach(p => { if (found.has(moved.get(p.path))) p.path = moved.get(p.path); });
+  if (found.size > 1) toast(`Found ${plural(found.size, 'photo')}`, 'ok');
+  S.doc.photos.forEach(updateLook);
+  renderAll();
+  refresh();
 }
 
 async function loadPrinters(refreshDriver = false) {
@@ -190,6 +246,9 @@ async function loadPrinters(refreshDriver = false) {
 async function loadDetails(refreshDriver = false) {
   S.details = null;
   S.plan = null;
+  S.on = null;
+  checkPrinter();
+  followOpenJobs();
   renderInspector();
   if (S.printer) {
     try {
@@ -216,7 +275,6 @@ function applyPrinterToDoc() {
   }
   if (paper && S.doc.layout === 'borderless' && !paper.borderless) S.doc.layout = 'bordered';
   S.doc.margin_mm = paper?.margin_mm ?? 3;
-  S.doc.disc_page_mm = S.details?.disc_page_mm ?? null;
 }
 
 // ------------------------------------------------------------------ options
@@ -227,7 +285,7 @@ function suggestPhotoMedia(o) {
   return by(/premium.*glossy/i) || by(/glossy/i) || by(/photo/i) || null;
 }
 
-/** The user's driver choices, plus a glossy-paper default for photo sizes. */
+/** The user's driver choices, plus the paper type: see paperTypeFor. */
 function effectiveOptions() {
   const d = S.details;
   if (!d) return {};
@@ -237,15 +295,27 @@ function effectiveOptions() {
   const mt = d.roles.media_type;
   if (mt) {
     delete out[mt];
-    const pick = mine[`@media:${S.doc.paper}`] ?? (currentPaper()?.photo ? suggestPhotoMedia(opt(mt)) : null);
+    const pick = paperTypeFor(mine, opt(mt));
     if (pick) out[mt] = pick;
   }
   return out;
 }
 
+/**
+ * The paper type for the current size: what was chosen for that size, or else the one that was
+ * in use before (`@media`). Only photo sizes don't take over plain paper: most come as photo paper.
+ */
+function paperTypeFor(mine, types) {
+  const own = mine[`@media:${S.doc.paper}`], last = types.choices.find(c => c.key === mine['@media']);
+  if (own) return own;
+  if (last && (!currentPaper()?.photo || /gloss|matte|photo|lust/i.test(last.label))) return last.key;
+  return currentPaper()?.photo ? suggestPhotoMedia(types) : null;
+}
+
 function setUserOpt(key, value) {
   const mine = (S.userOpts[S.printer] ||= {});
-  mine[key === '@media' ? `@media:${S.doc.paper}` : key] = value;
+  mine[key] = value;
+  if (key === '@media') mine[`@media:${S.doc.paper}`] = value;
 }
 
 const updatePlanSoon = debounce(updatePlan, 120);
@@ -326,9 +396,11 @@ function renderCells() {
     el.dataset.item = c.item;
     el.style.cssText = `left:${c.x * 100}%;top:${c.y * 100}%;width:${c.w * 100}%;height:${c.h * 100}%${c.tilt ? `;transform:rotate(${c.tilt}deg)` : ''}`;
     el.className = `cell${free ? ' item' : targetPhoto(c.target)?.fit === 'fill' ? ' fill' : ''}`;
-    const low = c.ppi > 0 && c.ppi < LOW_PPI;
-    el.title = low ? `Low resolution: about ${Math.round(c.ppi)} pixels per inch at this size` : free ? '' : 'Drag to reposition · scroll to zoom';
-    el.innerHTML = (low ? `<span class="lowres">Low res · ${Math.round(c.ppi)} ppi</span>` : '') + (selected ? itemHandles(S.doc.placements[c.item]) : '');
+    const low = c.ppi > 0 && c.ppi < LOW_PPI, photo = free ? S.doc.photos[S.doc.placements[c.item].photo] : targetPhoto(c.target);
+    const lost = photo && !opened(photo);
+    el.title = lost ? whyNot(photo) : low ? `Low resolution: about ${Math.round(c.ppi)} pixels per inch at this size` : free ? '' : 'Drag to reposition · scroll to zoom';
+    el.innerHTML = (lost ? '<span class="lowres">Photo missing</span>' : low ? `<span class="lowres">Low res · ${Math.round(c.ppi)} ppi</span>` : '')
+      + (selected ? itemHandles(S.doc.placements[c.item]) : '');
   });
   markCells();
   renderAids();
@@ -355,13 +427,16 @@ function renderChrome() {
   $$('#modeSwitch button').forEach(b => b.classList.toggle('on', b.dataset.mode === (S.editing ? 'edit' : S.doc.mode)));
   const proof = $('#proofBtn');
   proof.classList.toggle('on', !!proofFile());
+  $('#stage').classList.toggle('proofing', !!proofFile());
   proof.title = S.plan?.colors === 'screen' ? 'Shows what your paper and ink can do, with the colour profile the print is made with' : 'Only for prints that match the screen: see Printer → Colours';
 
-  const pill = $('#printerPill');
-  const info = printerInfo();
-  const state = !info ? 'none' : S.jobs.length ? 'printing' : info.state;
+  const [state, text] = printerStatus(), pill = $('#printerPill');
   pill.querySelector('.dot').className = `dot ${state}`;
-  pill.querySelector('.name').textContent = !info ? 'No printer' : S.jobs.length ? `Printing on ${info.description}…` : info.description;
+  pill.querySelector('.name').textContent = pill.title = text;
+  const stop = $('#cancelBtn');
+  stop.hidden = !S.jobs.length;
+  stop.disabled = S.jobs.every(j => j.stopping);
+  stop.textContent = S.jobs.length > 1 ? `Cancel ${S.jobs.length} prints` : 'Cancel print';
 
   const paper = currentPaper();
   if (S.doc.mode === 'photos') {
@@ -375,11 +450,24 @@ function renderChrome() {
   $('#jobCopies').textContent = S.copies;
   const printBtn = $('#printBtn');
   printBtn.disabled = !canPrint() || !S.printer;
-  printBtn.innerHTML = S.busy ? '<span class="spinner"></span>Preparing…' : S.copies > 1 ? `Print ${S.copies} copies` : 'Print';
+  printBtn.innerHTML = S.busy ? '<span class="spinner"></span>Preparing…' : S.copies > 1 ? `Print ${S.copies} copies…` : 'Print…';
   $('#dialogBtn').disabled = !canPrint();
   $('#pdfBtn').disabled = !canPrint();
   $('#undoBtn').disabled = !past.length && !unsaved();
   $('#redoBtn').disabled = !future.length;
+}
+
+/** What the dot and the text at the top say about the printer: [kind, words]. */
+function printerStatus() {
+  const info = printerInfo(), name = info?.description, job = S.jobs.find(j => j.problem) ?? S.jobs[0];
+  if (!info) return ['none', 'No printer'];
+  // While it's off, macOS goes on trying to connect to it.
+  if (job && S.on === false && /^Connecting|^$/.test(job.problem ?? '')) return ['problem', 'Printer is off or not connected'];
+  if (job?.problem) return [/^Connecting/.test(job.problem) ? 'printing' : 'problem', job.problem];
+  if (job) return ['printing', `${job.state === 'waiting' ? 'Waiting for' : 'Printing on'} ${name}…`];
+  if (info.state === 'disabled') return ['disabled', `${name} · paused`];
+  if (info.state === 'printing') return ['printing', `${name} · busy`];
+  return S.on ? ['on', name] : S.on === false ? ['off', `${name} · not answering`] : ['', name];
 }
 
 function renderLibrary() {
@@ -394,13 +482,14 @@ function renderLibrary() {
   const mark = '<span class="edited" title="Edited"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 5h6M12 5h2M2 11h2M8 11h6"/><circle cx="10" cy="5" r="1.8"/><circle cx="6" cy="11" r="1.8"/></svg></span>';
   box.innerHTML = photos.map((p, i) => {
     const m = S.meta[p.path] || {};
-    const cls = ['thumb',
+    const lost = !opened(p);
+    const cls = ['thumb', lost ? 'bad' : '',
       !disc && i === S.sel ? 'sel' : '',
       !disc && !p.copies ? 'skip' : '',
       disc && p.path === discPath ? 'sel on-disc' : ''].join(' ');
-    const badge = disc ? '' : !p.copies ? 'Skip' : p.copies > 1 ? `×${p.copies}` : '';
-    return `<div class="${cls}" data-i="${i}" title="${esc(m.name)}${disc ? ' — click to put on the disc' : ''}">`
-      + (m.thumb ? `<img src="${S.looks[p.path]?.thumb ?? m.thumb}" alt="">` : '')
+    const badge = lost ? 'Missing' : disc ? '' : !p.copies ? 'Skip' : p.copies > 1 ? `×${p.copies}` : '';
+    return `<div class="${cls}" data-i="${i}" title="${lost ? esc(whyNot(p)) : `${esc(m.name)}${disc ? ' — click to put on the disc' : ''}`}">`
+      + (lost ? esc(fileName(p.path)) : `<img src="${S.looks[p.path]?.thumb ?? m.thumb}" alt="">`)
       + (S.looks[p.path] ? mark : '')
       + (badge ? `<span class="badge">${badge}</span>` : '')
       + `<button type="button" class="x" data-action="remove" data-i="${i}" title="Remove">✕</button></div>`;
@@ -498,9 +587,22 @@ function printedSize() {
   return c?.size_mm?.[0] ? sizeText(...c.size_mm) : '';
 }
 
+/** What a photo's panel shows instead of its settings while its file is missing. */
+function lostSection(title, p, removeAction) {
+  return `<section class="card"><header><h3>${title}</h3><span class="sub">${esc(fileName(p.path))}</span></header>
+    <p class="hint warn">${esc(whyNot(p))}</p>
+    <p class="hint">Its place and its edits are kept. If its disk is connected again, the photo comes back by itself.</p>
+    <div class="btn-row">
+      <button type="button" class="btn small" data-action="find-photo">Find photo…</button>
+      <button type="button" class="btn small danger" data-action="${removeAction}">Remove</button>
+    </div>
+  </section>`;
+}
+
 function photoSection() {
   const p = selPhoto();
   if (!p) return '<section class="card"><header><h3>Photo</h3></header><p class="hint">Select a photo to set copies, crop, rotate or adjust it.</p></section>';
+  if (!opened(p)) return lostSection('Photo', p, 'remove-selected');
   const m = S.meta[p.path] || {};
   const frame = selFrame();
   const placing = isFree()
@@ -537,6 +639,7 @@ function discSection() {
 function discPhotoSection() {
   const p = S.doc.disc.photo;
   if (!p) return '<section class="card"><header><h3>Disc photo</h3></header><p class="hint">Click a photo in the library to use it as the disc background — or leave it plain and just add text.</p></section>';
+  if (!opened(p)) return lostSection('Disc photo', p, 'remove-disc-photo');
   const m = S.meta[p.path] || {};
   return `<section class="card"><header><h3>Disc photo</h3><span class="sub">${esc(m.name)}</span></header>
     <div class="row"><span>Rotate</span>${rotateButtons()}</div>
@@ -705,7 +808,7 @@ function stepHistory(from, to) {
   saved = JSON.stringify(S.doc);
   S.sel = Math.min(Math.max(S.sel, 0), S.doc.photos.length - 1);
   if (!selItem()) S.item = -1;
-  if (S.editing && !selPhoto()) { closeEditor(); return; }
+  if (S.editing && !opened(selPhoto())) { closeEditor(); return; }
   ed.spot = -1;
   S.doc.photos.forEach(updateLook);
   syncPageSize();
@@ -731,6 +834,18 @@ async function pageChanged() {
   if (!isFree()) S.page = 0;
   renderAll();
   refresh();
+}
+
+/** Another paper size. If that brings another paper type along, it says so. */
+function changePaper(id) {
+  const type = planned('media_type'), key = S.details?.roles.media_type;
+  const inUse = key && (S.plan?.options[key] ?? effectiveOptions()[key]);
+  if (inUse) (S.userOpts[S.printer] ||= {})['@media'] = inUse;
+  S.doc.paper = id;
+  S.plan = null; // it was for the old size
+  const now = planned('media_type');
+  if (type && now !== type) toast(`Paper type is now ${now}${S.userOpts[S.printer]?.[`@media:${id}`] ? ', as last time on this size' : ''}.`, 'info', 6000);
+  pageChanged();
 }
 
 /** Takes over the page size at once instead of waiting for the next preview. */
@@ -781,12 +896,8 @@ function setBind(path, value) {
   }
   const [obj, key] = resolve(path);
   if (!obj) return;
+  if (path === 'doc.paper') { changePaper(value); return; }
   obj[key] = value;
-
-  if (path === 'doc.paper') {
-    pageChanged();
-    return;
-  }
   if (/^text\.\d+\.style$/.test(path)) {
     obj.position = value === 'straight' ? -0.62 : 0.6;
     renderInspector();
@@ -810,6 +921,7 @@ function addCopies(photo, delta) {
 }
 
 function selectPhoto(i) {
+  if (S.editing && !opened(S.doc.photos[i])) { toast(whyNot(S.doc.photos[i]), 'warn', 6000); return; }
   S.sel = i;
   if (S.editing) {
     if (isFree()) S.item = S.doc.placements.findIndex(p => p.photo === i);
@@ -842,6 +954,7 @@ function showPage(i) {
 }
 
 function setDiscPhoto(path) {
+  if (!opened({ path })) { toast(whyNot({ path }), 'warn', 6000); return; }
   // On the disc, a photo starts with the edits it has in the library.
   if (S.doc.disc.photo?.path !== path) S.doc.disc.photo = { ...newPhoto(path), adjust: structuredClone(S.doc.photos.find(p => p.path === path)?.adjust ?? noAdjust()) };
   if (S.editing) openPhoto();
@@ -857,7 +970,7 @@ async function removePhoto(i) {
   if (S.sel >= S.doc.photos.length) S.sel = S.doc.photos.length - 1;
   S.item = -1;
   S.page = Math.min(S.page, Math.max(0, S.pages - 1));
-  if (S.editing) { if (selPhoto()) openPhoto(); else closeEditor(); }
+  if (S.editing) { if (opened(selPhoto())) openPhoto(); else closeEditor(); }
   if (isFree()) await arrange();
   renderAll();
   refresh();
@@ -877,7 +990,7 @@ async function addPaths(paths) {
   const failed = [];
   let first = -1;
   for (const m of metas) {
-    if (m.error) { failed.push(m.name); continue; }
+    if (m.error) { failed.push(m); continue; }
     S.meta[m.path] = m;
     if (known.has(m.path)) continue;
     known.add(m.path);
@@ -886,7 +999,8 @@ async function addPaths(paths) {
     S.doc.photos.push(p);
     if (first < 0) first = S.doc.photos.length - 1;
   }
-  if (failed.length) toast(`Couldn’t open ${failed.slice(0, 3).join(', ')}${failed.length > 3 ? ` and ${failed.length - 3} more` : ''}`, 'error', 7000);
+  if (failed.length === 1) toast(failed[0].error, 'error', 7000);
+  else if (failed.length) toast(`Couldn’t open ${failed.slice(0, 3).map(m => m.name).join(', ')}${failed.length > 3 ? ` and ${failed.length - 3} more` : ''}`, 'error', 7000);
   if (first >= 0) {
     if (S.doc.mode === 'disc' && !S.doc.disc.photo) S.doc.disc.photo = newPhoto(S.doc.photos[first].path);
     S.sel = S.sel < 0 ? first : S.sel;
@@ -921,21 +1035,63 @@ async function busy(label, fn) {
   }
 }
 
-function doPrint() {
+/** Shows what's about to be printed. Nothing goes to the printer until that's confirmed. */
+async function askPrint() {
   if (!canPrint()) return;
-  if (!S.printer) return toast('No printer found. Add your Epson in System Settings → Printers & Scanners.', 'error');
+  if (!S.printer) { toast('No printer found. Add your Epson in System Settings → Printers & Scanners.', 'error'); return; }
+  checkPrinter();
+  await updatePlan();
+  const disc = S.doc.mode === 'disc', sheets = S.pages * S.copies;
+  const used = disc ? [S.doc.disc.photo].filter(Boolean) : S.doc.photos.filter(p => p.copies > 0);
+  const lost = used.filter(p => !opened(p));
+  const sizes = S.doc.photos.map(p => [S.meta[p.path]?.width ?? 0, S.meta[p.path]?.height ?? 0]);
+  const low = disc ? [] : (await invoke('resolutions', { doc: S.doc, sizes }).catch(() => [])).filter(([, ppi]) => ppi < LOW_PPI);
+  if ($('dialog[open]')) return; // asked twice
+
+  const colours = S.plan?.colors === 'screen' ? 'Match screen' : /epson/i.test(S.details?.nickname) ? 'Epson look' : 'Printer’s own';
+  const rows = [
+    ['Printer', printerLabel()],
+    ['Paper', disc ? 'CD/DVD in the disc tray' : `${currentPaper()?.name}, ${S.plan?.borderless ? 'to the edge' : 'with a white border'}`],
+    ['Paper type', planned('media_type')],
+    ['Quality', planned('quality')],
+    ['Colours', `${colours}${S.lighter ? `, brightness ${FMT.signed(S.lighter)}` : ''}`],
+    ['Prints', disc ? '' : `${slotCount()} on ${plural(S.pages, 'sheet')}${S.copies > 1 ? `, ${S.copies} times` : ''}`],
+  ];
+  const notes = [
+    ...(lost.length ? [`${lost.map(p => fileName(p.path)).join(', ')} can’t be found. Select ${lost.length === 1 ? 'it' : 'them'} to find ${lost.length === 1 ? 'it' : 'them'} again, or remove ${lost.length === 1 ? 'it' : 'them'}.`] : []),
+    ...(low.length ? [`${low.length === 1 ? 'One print has' : `${low.length} prints have`} a low resolution (${Math.round(Math.min(...low.map(l => l[1])))} pixels per inch) and may look blurred.`] : []),
+    ...(S.plan?.warnings ?? []),
+  ];
+  $('#askTitle').textContent = `Print ${plural(sheets, disc ? 'disc' : 'sheet')}?`;
+  $('#askList').innerHTML = rows.filter(r => r[1]).map(([name, value]) => `<dt>${name}</dt><dd>${esc(value)}</dd>`).join('');
+  $('#askNotes').innerHTML = notes.map(n => `<p class="hint warn">${esc(n)}</p>`).join('') + '<p class="hint warn" id="askOff" hidden></p>';
+  $('#askPrint').disabled = lost.length > 0;
+  $('#printDialog').showModal();
+  syncAsk();
+}
+
+/** The printer may only turn out to be off while the question is open. */
+function syncAsk() {
+  const note = $('#askOff');
+  if (!note) return;
+  note.hidden = S.on !== false;
+  note.textContent = `${printerLabel()} doesn’t answer. Switch it on first, or the print waits until you do.`;
+}
+
+function doPrint() {
+  if (!canPrint() || !S.printer) return;
   busy('print', async () => {
     const r = await invoke('print_doc', { doc: S.doc, request: { printer: S.printer, options: effectiveOptions(), copies: S.copies, colors: S.colors, lighter: S.lighter } });
     toast(`Sent to ${printerLabel()}`, 'ok');
     (r.warnings || []).forEach(w => toast(w, 'warn', 7000));
-    watchJob(r.job_id);
+    follow({ id: r.job_id, state: 'waiting', problem: null });
   });
 }
 
 function doDialog() {
   if (!canPrint()) return;
   busy('dialog', async () => {
-    await invoke('print_dialog', { doc: S.doc, printer: S.printer, options: effectiveOptions(), lighter: S.lighter });
+    if (await invoke('print_dialog', { doc: S.doc, printer: S.printer, options: effectiveOptions(), lighter: S.lighter })) followOpenJobs();
   });
 }
 
@@ -943,23 +1099,63 @@ function doPdf() {
   if (!canPrint()) return;
   busy('pdf', async () => {
     const path = await invoke('export_pdf', { doc: S.doc });
-    if (path) toast(`Saved ${path.split(/[\\/]/).pop()}`, 'ok');
+    if (path) toast(`Saved ${fileName(path)}`, 'ok');
   });
 }
 
-function watchJob(id) {
+/** Keeps an eye on a print until the printer has all of it, or it failed or was cancelled. */
+function follow(job) {
+  if (S.jobs.some(j => j.id === job.id)) return;
   const printer = S.printer;
-  S.jobs.push(id);
+  let pause = 2000;
+  S.jobs.push(job);
   renderChrome();
-  const started = Date.now();
-  const tick = async () => {
-    const active = await invoke('job_active', { printer, job_id: id }).catch(() => false);
-    if (active && Date.now() - started < 30 * 60e3) { setTimeout(tick, 2500); return; }
-    S.jobs = S.jobs.filter(j => j !== id);
+  const look = async () => {
+    const now = await invoke('job_state', { printer, job_id: job.id }).catch(() => null);
+    if (!now || ['waiting', 'printing'].includes(now.state)) {
+      Object.assign(job, now);
+      renderChrome();
+      pause = Math.min(pause * 1.2, 10e3);
+      setTimeout(look, pause);
+      return;
+    }
+    S.jobs = S.jobs.filter(j => j !== job);
     renderChrome();
-    if (!active) toast('Print job finished', 'ok');
+    checkPrinter();
+    if (now.state === 'done') toast('Print job finished', 'ok');
+    else if (now.state === 'cancelled') toast('Print cancelled', 'info');
+    else if (now.state === 'failed') toast(`The print failed${now.problem ? `: ${now.problem}` : '. macOS didn’t say why.'}`, 'error', 12e3);
   };
-  setTimeout(tick, 2500);
+  setTimeout(look, pause);
+}
+
+/** Picks up prints that were still waiting when Lustre was closed. */
+async function followOpenJobs() {
+  if (S.printer) (await invoke('open_jobs', { printer: S.printer }).catch(() => null) ?? []).forEach(follow);
+}
+
+async function cancelPrints() {
+  const jobs = S.jobs.filter(j => !j.stopping);
+  jobs.forEach(j => { j.stopping = true; });
+  renderChrome();
+  for (const j of jobs) await invoke('cancel_job', { job_id: j.id }).catch(e => { j.stopping = false; toast(String(e), 'error'); });
+  renderChrome();
+}
+
+let checking = false;
+/** Finds out whether the printer is on. That can take some seconds; everything else goes on meanwhile. */
+async function checkPrinter() {
+  if (checking || !S.printer || document.hidden) return;
+  checking = true;
+  const printer = S.printer;
+  const [on, all] = await Promise.all([invoke('printer_on', { printer }).catch(() => null), invoke('list_printers').catch(() => [])]);
+  checking = false;
+  // It may have been paused or resumed in System Settings.
+  S.printers.forEach(p => { p.state = all?.find(q => q.name === p.name)?.state ?? p.state; });
+  if (printer !== S.printer) { checkPrinter(); return; }
+  S.on = on;
+  renderChrome();
+  syncAsk();
 }
 
 async function showDiagnostics() {
@@ -995,7 +1191,9 @@ function bindStatic() {
     refresh();
   }));
   ['#addBtn', '#addBtn2', '#addBtn3'].forEach(s => $(s).addEventListener('click', addViaDialog));
-  $('#printBtn').addEventListener('click', doPrint);
+  $('#printBtn').addEventListener('click', askPrint);
+  $('#askPrint').addEventListener('click', () => { $('#printDialog').close(); doPrint(); });
+  $('#cancelBtn').addEventListener('click', cancelPrints);
   $('#dialogBtn').addEventListener('click', doDialog);
   $('#pdfBtn').addEventListener('click', doPdf);
   $('#prevPage').addEventListener('click', () => showPage(S.page - 1));
@@ -1011,7 +1209,6 @@ function bindStatic() {
       return;
     }
     S.proof = !S.proof;
-    $('#stage').classList.toggle('proofing', S.proof);
     renderChrome();
     schedulePreview();
   });
@@ -1117,6 +1314,9 @@ function bindStatic() {
         break;
       case 'edit':
         openEditor();
+        break;
+      case 'find-photo':
+        findPhoto();
         break;
       case 'match-paper':
         $('#matchDialog').showModal();
@@ -1225,7 +1425,7 @@ function bindStatic() {
     const mod = e.metaKey || e.ctrlKey;
     const k = e.key.toLowerCase();
     if (mod && k === 'o') { e.preventDefault(); addViaDialog(); }
-    else if (mod && k === 'p') { e.preventDefault(); e.shiftKey ? doDialog() : doPrint(); }
+    else if (mod && k === 'p') { e.preventDefault(); e.shiftKey ? doDialog() : askPrint(); }
     else if (e.target.type === 'text') return; // has its own undo
     else if (mod && k === 'z') { e.preventDefault(); document.activeElement?.blur?.(); e.shiftKey ? redo() : undo(); }
     else if (typing) return;
@@ -1250,6 +1450,10 @@ function bindStatic() {
   // The rulers follow the page once it has settled at its new size, and the colour scheme.
   $('#page').addEventListener('transitionend', renderAids);
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { renderAids(); syncEdit(); });
+
+  // Back from another app: a disk may be connected again, or the printer switched on.
+  window.addEventListener('focus', () => { retryLost(); checkPrinter(); });
+  setInterval(checkPrinter, 60e3);
 
   // Files dragged in from Finder.
   const webview = window.__TAURI__.webview?.getCurrentWebview?.();

@@ -189,10 +189,22 @@ pub fn leave_colors_alone(ppd: &Ppd, opts: &mut Options) {
     }
 }
 
+/// Where the middle of the disc lies on the driver's page for the disc tray, in mm from the top
+/// left. That page is as large as A4, and the driver lets no ink through except on the disc:
+/// that's how the place was found, and Photo+ has the same numbers (1062 and 956 in 1/360 inch).
+/// Pages the size of a disc have it in the middle.
+pub fn disc_centre((w_mm, h_mm): (f32, f32)) -> (f32, f32) {
+    if w_mm > 200.0 {
+        (1062.0 / 360.0 * 25.4, 956.0 / 360.0 * 25.4)
+    } else {
+        (w_mm / 2.0, h_mm / 2.0)
+    }
+}
+
 /// The page on which paper of this size, rendered at `resolution`, comes out exact when
 /// printed borderless. The driver enlarges such a page by `scale` around its centre and
-/// prints it slightly low, so a design drawn over the whole page gets 3 to 7 % too big.
-/// (Pages with margins are printed as they are.)
+/// prints it slightly low, so a design drawn over the whole page gets 3 to 7 % too big and
+/// loses 3 to 5 mm at the edges. (Pages with margins are printed as they are.)
 ///
 /// The offset was measured on the L8050 for every borderless size: 18 pixels at 720 dpi on
 /// 9 × 13 and 10 × 15 cm paper, 24 on all others.
@@ -205,6 +217,7 @@ pub fn borderless_mount(w_mm: f32, h_mm: f32, resolution: f32, scale: f32) -> Mo
         y: (overhang(h_mm) - low_by).round() as u32,
         w: (paper(w_mm) * scale).round() as u32,
         h: (paper(h_mm) * scale).round() as u32,
+        page_mm: (w_mm, h_mm),
     }
 }
 

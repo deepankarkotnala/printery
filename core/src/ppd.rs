@@ -371,7 +371,7 @@ com.apple.print.preset.quality mid"
 setpagedevice"
 *End
 *PageSize A5/A5: "<</PageSize[420 595]>>setpagedevice"
-*PageSize EPCD/12 x 12 cm (CD/DVD): "<</PageSize[340.16 340.16]>>setpagedevice"
+*PageSize A4.ManuCDR/A4 (Disc<2F>ID Card Tray): "<</PageSize[595.20 841.80]/ImagingBBox null>>setpagedevice"
 *CloseUI: *PageSize
 *OpenUI *PageRegion: PickOne
 *DefaultPageRegion: A4
@@ -384,20 +384,20 @@ setpagedevice"
 *ImageableArea EPKG/10 x 15 cm (4 x 6 in): "8.5 8.5 279.5 423.5"
 *ImageableArea EPKG.NMgn: "0 0 288 432"
 *ImageableArea A5: "8.5 8.5 411.5 586.5"
-*ImageableArea EPCD: "0 0 340.16 340.16"
+*ImageableArea A4.ManuCDR/A4 (Disc<2F>ID Card Tray): "8.40 8.39 586.80 833.40"
 *PaperDimension A4/A4: "595 842"
 *PaperDimension A4.NMgn: "595 842"
 *PaperDimension EPKG: "288 432"
 *PaperDimension EPKG.NMgn: "288 432"
 *PaperDimension A5: "420 595"
-*PaperDimension EPCD: "340.16 340.16"
+*PaperDimension A4.ManuCDR/A4 (Disc<2F>ID Card Tray): "595.20 841.80"
 *CloseGroup: General
 *OpenGroup: EPIJ/Epson Settings
 *OpenUI *EPIJ_PSrc/Page Setup: PickOne
 *DefaultEPIJ_PSrc: 2
 *EPIJ_PSrc 2/Standard: ""
 *EPIJ_PSrc 3/Borderless: ""
-*EPIJ_PSrc 25/CD/DVD: ""
+*EPIJ_PSrc 25/Disc<2F>ID Card Tray: ""
 *CloseUI: *EPIJ_PSrc
 *OpenUI *EPIJ_Size/Paper Size: PickOne
 *DefaultEPIJ_Size: 1

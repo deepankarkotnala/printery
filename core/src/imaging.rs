@@ -8,16 +8,33 @@ use image::{metadata::Orientation, DynamicImage, ImageDecoder, ImageReader, RgbI
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
-pub const IMAGE_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "bmp", "gif",
+const PICTURES: &[&str] = &["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "bmp", "gif"];
+/// Camera originals, which macOS develops.
+const RAW: &[&str] = &[
+    "dng", "arw", "sr2", "srf", "nef", "nrw", "cr2", "cr3", "crw", "raf", "orf", "rw2", "rwl", "pef", "srw", "3fr", "fff", "iiq", "erf", "mrw",
+    "dcr", "kdc", "mos",
 ];
 
-pub fn is_image_path(p: &Path) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+/// The kinds of files that can be opened, by their extensions.
+pub fn extensions() -> Vec<&'static str> {
+    [PICTURES, RAW].concat()
+}
+
+fn has_extension(p: &Path, list: &[&str]) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| list.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+pub fn is_picture(p: &Path) -> bool {
+    has_extension(p, PICTURES)
+}
+
+/// By its name or, for DNG files that go by another one, by what's inside.
+pub fn is_raw(p: &Path) -> bool {
+    const DNG_VERSION: u32 = 50706;
+    has_extension(p, RAW) || tiff_tag(p, DNG_VERSION).is_some()
 }
 
 /// A photo ready for editing and printing, plus the size of the original file (for resolution
@@ -43,9 +60,17 @@ impl SourceImage {
 
 /// Decodes a photo, upright and on white. `max_edge` makes it smaller on the way (for previews).
 pub fn load(path: &Path, max_edge: Option<u32>) -> Result<SourceImage, String> {
-    let d = match decode(path) {
-        Ok(d) => d,
-        Err(e) => convert_with_sips(path).ok_or(e)?,
+    if matches!(path.try_exists(), Ok(false)) {
+        return Err(format!("{} can’t be found. It was moved or renamed, or its disk isn’t connected.", file_name(path)));
+    }
+    let d = if is_raw(path) {
+        // Read as an ordinary picture, all there is in one is a tiny preview.
+        convert_with_sips(path).ok_or_else(|| format!("{}: macOS can’t open RAW files from this camera", file_name(path)))?
+    } else {
+        match decode(path) {
+            Ok(d) => d,
+            Err(e) => convert_with_sips(path).ok_or(e)?,
+        }
     };
     let (w, h) = (d.img.width(), d.img.height());
     let long = w.max(h) as f32;
@@ -94,6 +119,11 @@ fn decode(path: &Path) -> Result<Decoded, String> {
 /// Which way up a TIFF file is, which the image crate doesn't say.
 fn tiff_orientation(path: &Path) -> Option<Orientation> {
     const ORIENTATION: u32 = 274;
+    tiff_tag(path, ORIENTATION).and_then(|v| Orientation::from_exif(v as u8))
+}
+
+/// A number from the notes at the start of a TIFF file, which most RAW files are too.
+fn tiff_tag(path: &Path, tag: u32) -> Option<u32> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut head = [0; 8];
     file.read_exact(&mut head).ok()?;
@@ -111,17 +141,16 @@ fn tiff_orientation(path: &Path) -> Option<Orientation> {
     file.read_exact(&mut count).ok()?;
     let mut entries = vec![0; number(&count) as usize * 12];
     file.read_exact(&mut entries).ok()?;
-    let entry = entries.chunks(12).find(|e| number(&e[..2]) == ORIENTATION)?;
-    Orientation::from_exif(number(&entry[8..10]) as u8)
+    let entry = entries.chunks(12).find(|e| number(&e[..2]) == tag)?;
+    Some(number(&entry[8..10]))
 }
 
-/// Formats the image crate can't read (HEIC from iPhones, RAW, ...) go through macOS `sips`.
+/// What the image crate can't read (HEIC from iPhones, RAW, ...) goes through macOS `sips`.
 #[cfg(target_os = "macos")]
 fn convert_with_sips(path: &Path) -> Option<Decoded> {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut h);
-    let out = std::env::temp_dir().join(format!("lustre-sips-{:016x}.tiff", h.finish()));
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let name = format!("lustre-sips-{}-{}.tiff", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+    let out = std::env::temp_dir().join(name);
     let ok = std::process::Command::new("/usr/bin/sips")
         .args(["-s", "format", "tiff"]) // uncompressed, so it only takes a moment
         .arg(path)
@@ -296,6 +325,24 @@ mod tests {
         assert_eq!(s.img.dimensions(), (1, 2));
         assert!(s.img.get_pixel(0, 0)[0] < s.img.get_pixel(0, 1)[0]);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn missing_files_and_raw_files_are_told_apart_from_pictures() {
+        let gone = load(Path::new("/not/there/IMG_1.jpg"), None).err().unwrap();
+        assert!(gone.starts_with("IMG_1.jpg can’t be found"), "{gone}");
+        assert!(is_raw(Path::new("/a/DSC1.ARW")) && is_raw(Path::new("b.nef")) && !is_raw(Path::new("b.jpg")));
+        assert!(is_picture(Path::new("b.JPG")) && !is_picture(Path::new("b.nef")) && extensions().contains(&"dng"));
+        // A DNG under another name: a TIFF file with a DNG version among its notes. Opening it
+        // must not show the little picture inside, even where macOS can't develop it.
+        let file = std::env::temp_dir().join("lustre-test-renamed.tif");
+        let mut bytes = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        bytes.extend(50706u16.to_le_bytes());
+        bytes.extend([1, 0, 4, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0]);
+        std::fs::write(&file, bytes).unwrap();
+        assert!(is_raw(&file));
+        assert!(load(&file, None).err().unwrap().contains("RAW"));
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

@@ -28,7 +28,7 @@ fn main() -> Result<(), String> {
     let details = cups::details(&printer.name, &ppd, source);
 
     let photo = Photo { path: photo.clone(), ..Default::default() };
-    let mut doc = Doc { paper: paper.clone(), auto_rotate: false, disc_page_mm: details.disc_page_mm, photos: vec![photo], ..Default::default() };
+    let mut doc = Doc { paper: paper.clone(), auto_rotate: false, photos: vec![photo], ..Default::default() };
     if let Some(p) = details.papers.iter().find(|p| p.id == *paper) {
         doc.margin_mm = p.margin_mm;
     }

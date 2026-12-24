@@ -18,4 +18,5 @@ pub mod paper_profile;
 pub mod pdf;
 pub mod ppd;
 pub mod render;
+pub mod session;
 pub mod text;

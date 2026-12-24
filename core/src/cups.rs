@@ -5,21 +5,22 @@
 use crate::epson;
 use crate::job::{Mount, PRINT_DPI};
 use crate::layout;
-use crate::model::{Doc, Layout, Mode};
+use crate::model::{Doc, Mode};
 use crate::paper::{self, Paper};
 use crate::ppd::{self, PageSize, Ppd, PpdOption};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Rendering finer than this only takes longer.
 const MAX_DPI: f32 = 720.0;
 
 fn tool(name: &str) -> String {
-    // GUI apps get a minimal PATH; the CUPS tools live in /usr/bin on macOS.
-    let full = format!("/usr/bin/{name}");
-    if Path::new(&full).exists() { full } else { name.to_string() }
+    // GUI apps get a minimal PATH; this is where macOS has the CUPS tools.
+    let full = ["/usr/bin", "/usr/sbin"].map(|dir| format!("{dir}/{name}"));
+    full.into_iter().find(|f| Path::new(f).exists()).unwrap_or_else(|| name.to_string())
 }
 
 fn run(name: &str, args: &[&str]) -> Result<String, String> {
@@ -206,7 +207,6 @@ pub struct PrinterDetails {
     pub qualities: BTreeMap<String, Vec<String>>,
     pub papers: Vec<PaperSupport>,
     pub disc: bool,
-    pub disc_page_mm: Option<[f32; 2]>,
 }
 
 pub fn details(name: &str, ppd: &Ppd, source: OptionSource) -> PrinterDetails {
@@ -235,7 +235,6 @@ pub fn details(name: &str, ppd: &Ppd, source: OptionSource) -> PrinterDetails {
             }
         })
         .collect();
-    let disc_size = disc_size(ppd);
     let decided = [&roles.page_setup, &roles.size_aux].into_iter().flatten().map(String::as_str);
     let epson_only: &[&str] = if epson::is_epson(ppd) { &epson::MANAGED } else { &[] };
     let managed = ["PageSize", "PageRegion"].into_iter().chain(decided).chain(epson_only.iter().copied()).map(String::from).collect();
@@ -249,8 +248,7 @@ pub fn details(name: &str, ppd: &Ppd, source: OptionSource) -> PrinterDetails {
         source,
         options: ppd.options.clone(),
         sizes: ppd.sizes.clone(),
-        disc: disc_size.is_some() || has_setup(paper::is_disc_label),
-        disc_page_mm: disc_size.map(|s| [s.w_mm, s.h_mm]),
+        disc: disc_size(ppd).is_some() || has_setup(paper::is_disc_label),
         roles,
         managed,
         qualities,
@@ -321,7 +319,7 @@ pub struct Plan {
     pub borderless: bool,
     /// Density to render the page at, so one pixel here is one pixel in the driver.
     pub dpi: f32,
-    /// Corrects for the driver enlarging the page, where prints must have an exact size.
+    /// Makes up for the driver enlarging borderless pages, and puts discs in their place.
     pub mount: Option<Mount>,
     /// What was asked for, or what's possible with this paper.
     pub colors: Colors,
@@ -442,16 +440,9 @@ pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>, colors: Color
             epson::leave_colors_alone(ppd, opts);
             plan.colors = Colors::Screen;
         }
-        let resolution = opts.get("Resolution").and_then(|r| epson::dpi(r)).unwrap_or(PRINT_DPI);
-        // The driver enlarges borderless pages. Rendering them that much finer avoids a second
-        // resampling; in the free layout the page is made larger instead, to keep sizes exact.
-        let scale = size.map_or(1.0, |s| s.borderless_scale);
-        match paper.filter(|_| borderless && doc.layout == Layout::Free) {
-            Some(p) => {
-                plan.dpi = resolution;
-                plan.mount = Some(epson::borderless_mount(p.w_mm, p.h_mm, resolution, scale));
-            }
-            None => plan.dpi = resolution * scale,
+        plan.dpi = opts.get("Resolution").and_then(|r| epson::dpi(r)).unwrap_or(PRINT_DPI);
+        if let (Some(p), Some(s)) = (paper.filter(|_| borderless), size) {
+            plan.mount = Some(epson::borderless_mount(p.w_mm, p.h_mm, plan.dpi, s.borderless_scale));
         }
     } else if let Some(quality) = opt(&roles.quality) {
         // AirPrint and other drivers. A paper gets the quality its macOS preset has ("Photo on
@@ -468,6 +459,11 @@ pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>, colors: Color
             dpi /= 2.0;
         }
         plan.dpi = dpi;
+    }
+    if let Some(s) = size.filter(|_| disc) {
+        let page = (s.w_mm, s.h_mm);
+        let centre = if epson::is_epson(ppd) { epson::disc_centre(page) } else { (page.0 / 2.0, page.1 / 2.0) };
+        plan.mount = Some(Mount::for_disc(page, centre, plan.dpi));
     }
     plan
 }
@@ -492,11 +488,131 @@ pub fn submit(printer: &str, file: &Path, title: &str, copies: u32, options: &BT
         .ok_or_else(|| format!("Unexpected reply from lp: {}", out.trim()))
 }
 
-/// Whether the job is still queued or printing.
-pub fn job_active(printer: &str, job_id: &str) -> bool {
-    run("lpstat", &["-o", printer])
-        .map(|t| t.lines().any(|l| l.split_whitespace().next() == Some(job_id)))
-        .unwrap_or(false)
+/// How a job's title starts, to know Lustre's own ones.
+pub const JOB_PREFIX: &str = "Lustre - ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobState {
+    /// Not sent to the printer yet, or not all of it.
+    Waiting,
+    Printing,
+    Done,
+    Cancelled,
+    Failed,
+    /// The print system doesn't know it any more.
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Job {
+    /// As `lp` reports it, e.g. `EPSON_L8050_Series-42`.
+    pub id: String,
+    pub state: JobState,
+    /// What it's waiting for or why it failed, in words.
+    pub problem: Option<String>,
+}
+
+pub fn job(printer: &str, id: &str) -> Job {
+    let number = id.rsplit('-').next().unwrap_or_default();
+    let answer = ask(printer, "Get-Job-Attributes", &format!("ATTR integer job-id {number}")).unwrap_or_default();
+    let found = parse_jobs(printer, &answer).pop().map(|(job, _)| job);
+    found.unwrap_or(Job { id: id.into(), state: JobState::Unknown, problem: None })
+}
+
+/// Lustre's jobs that aren't finished, also those from the last time it ran.
+pub fn open_jobs(printer: &str) -> Vec<Job> {
+    let answer = ask(printer, "Get-Jobs", "ATTR boolean my-jobs true\nATTR keyword which-jobs not-completed").unwrap_or_default();
+    parse_jobs(printer, &answer).into_iter().filter(|(_, title)| title.starts_with(JOB_PREFIX)).map(|(job, _)| job).collect()
+}
+
+pub fn cancel(id: &str) -> Result<(), String> {
+    run("cancel", &[id]).map(|_| ())
+}
+
+/// Asks the print system about its jobs in its own language, IPP. `lpstat` doesn't tell a
+/// finished job from one that failed.
+fn ask(printer: &str, operation: &str, question: &str) -> Result<String, String> {
+    let request = format!(
+        "{{\nOPERATION {operation}\nGROUP operation-attributes-tag\nATTR charset attributes-charset utf-8\n\
+         ATTR language attributes-natural-language en\nATTR uri printer-uri $uri\nATTR name requesting-user-name $user\n{question}\n\
+         ATTR keyword requested-attributes job-id,job-name,job-state,job-printer-state-reasons,job-printer-state-message\n}}\n"
+    );
+    let fail = |e: std::io::Error| format!("Could not run ipptool: {e}");
+    let mut child = Command::new(tool("ipptool"))
+        .args(["-tv", &format!("ipp://localhost/printers/{}", url_path(printer)), "/dev/stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(fail)?;
+    child.stdin.take().expect("it's piped").write_all(request.as_bytes()).map_err(fail)?;
+    let out = child.wait_with_output().map_err(fail)?;
+    // It repeats the request first.
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.split_once("RECEIVED:").map(|(_, answer)| answer.to_string()).unwrap_or_default())
+}
+
+/// The jobs in an answer of `ipptool`, with their titles.
+fn parse_jobs(printer: &str, answer: &str) -> Vec<(Job, String)> {
+    let read = |part: &str| {
+        // "    job-state (enum) = processing"
+        let values: BTreeMap<&str, &str> = part
+            .lines()
+            .filter_map(|l| l.trim().split_once(" (")?.1.split_once(") = ").map(|(_, v)| (l.trim().split(' ').next().unwrap_or_default(), v.trim())))
+            .collect();
+        let state = match *values.get("job-state")? {
+            "completed" => JobState::Done,
+            "canceled" => JobState::Cancelled,
+            "aborted" => JobState::Failed,
+            "processing" => JobState::Printing,
+            _ => JobState::Waiting,
+        };
+        let value = |name: &str| values.get(name).copied().unwrap_or_default();
+        let over = matches!(state, JobState::Done | JobState::Cancelled);
+        let problem = if over { None } else { problem(value("job-printer-state-reasons"), value("job-printer-state-message")) };
+        Some((Job { id: format!("{printer}-{}", values.get("job-id")?), state, problem }, value("job-name").to_string()))
+    };
+    answer.split("-- separator --").filter_map(read).collect()
+}
+
+/// What keeps a printer from going on. The print system has fixed names for the usual reasons
+/// and sometimes a message of its own.
+fn problem(reasons: &str, message: &str) -> Option<String> {
+    const KNOWN: [(&str, &str); 12] = [
+        ("media-jam", "Paper is stuck in the printer"),
+        ("media-empty", "The printer is out of paper"),
+        ("media-needed", "The printer is out of paper"),
+        ("input-tray-missing", "The printer’s paper tray is missing"),
+        ("cover-open", "A cover of the printer is open"),
+        ("door-open", "A cover of the printer is open"),
+        ("marker-supply-empty", "The printer is out of ink"),
+        ("paused", "The printer is paused in System Settings → Printers & Scanners"),
+        ("offline", "Printer is off or not connected"),
+        ("shutdown", "Printer is off or not connected"),
+        ("timed-out", "Printer is off or not connected"),
+        ("connecting-to-device", "Connecting to the printer…"),
+    ];
+    let known = KNOWN.iter().find(|(name, _)| reasons.split(',').any(|r| r.trim().starts_with(name)));
+    known.map(|(_, words)| words.to_string()).or_else(|| Some(message.to_string()).filter(|m| !m.is_empty()))
+}
+
+/// Whether the printer is switched on and connected right now. That takes macOS up to four
+/// seconds to find out. `None` if there's no telling, as with printers that have a fixed address.
+pub fn is_on(printer: &str) -> Option<bool> {
+    let device = run("lpstat", &["-v", printer]).ok()?.lines().next()?.split_once(": ")?.1.to_string();
+    let (kind, _) = device.split_once("://")?;
+    if !["dnssd", "usb"].contains(&kind) {
+        return None;
+    }
+    let seen = run("lpinfo", &["--timeout", "4", "--include-schemes", kind, "-v"]).ok()?;
+    Some(lists_device(&seen, &device))
+}
+
+/// Whether a list from `lpinfo` has this device. What follows a "?" is how to talk to it.
+fn lists_device(list: &str, device: &str) -> bool {
+    let plain = |d: &str| d.split('?').next().unwrap_or_default().trim_end_matches('/').to_string();
+    list.lines().filter_map(|l| l.split_once(' ')).any(|(_, d)| plain(d) == plain(device))
 }
 
 /// Everything useful for debugging a printer setup, as plain text.
@@ -528,6 +644,7 @@ pub fn diagnostics(printer: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Layout;
     use crate::ppd::SAMPLE_EPSON;
 
     fn epson() -> Ppd {
@@ -544,6 +661,48 @@ mod tests {
         assert_eq!(ps[0].ppd_path.as_deref(), Some("/private/etc/cups/ppd/EPSON_L8050_Series.ppd"));
         assert_eq!(ps[1].state, "disabled");
         assert_eq!(ps[1].description, "Office");
+    }
+
+    #[test]
+    fn jobs_and_what_became_of_them() {
+        // As `ipptool` answers on macOS 27, shortened.
+        let answer = |state: &str, reasons: &str, message: &str| format!(" 218 bytes in response
+        status-code = successful-ok (successful-ok)
+        attributes-charset (charset) = utf-8
+        job-name (nameWithoutLanguage) = Lustre - 2 photos on a4
+        job-id (integer) = 64
+        job-state (enum) = {state}
+        job-state-reasons (keyword) = processing-to-stop-point
+        job-printer-state-message (textWithoutLanguage) = {message}
+        job-printer-state-reasons (keyword) = {reasons}
+");
+        let read = |state: &str, reasons: &str, message: &str| {
+            let (job, title) = parse_jobs("EPSON", &answer(state, reasons, message)).pop().unwrap();
+            assert_eq!((job.id.as_str(), title.starts_with(JOB_PREFIX)), ("EPSON-64", true));
+            (job.state, job.problem)
+        };
+        let says = |text: &str| Some(text.to_string());
+        assert_eq!(read("completed", "none", ""), (JobState::Done, None));
+        assert_eq!(read("canceled", "none", "Unable to write print data: Broken pipe"), (JobState::Cancelled, None));
+        assert_eq!(read("aborted", "none", "Filter failed"), (JobState::Failed, says("Filter failed")));
+        assert_eq!(read("processing", "none", ""), (JobState::Printing, None));
+        assert_eq!(read("processing", "connecting-to-device,offline-report", "").1, says("Printer is off or not connected"));
+        assert_eq!(read("processing", "media-empty-error", "x").1, says("The printer is out of paper"));
+        assert_eq!(read("pending", "paused", "").0, JobState::Waiting);
+
+        let two = format!("{}        -- separator --\n{}", answer("pending", "none", ""), answer("processing", "none", "").replace("Lustre - 2 photos on a4", "Letter (draft) = final"));
+        let titles: Vec<String> = parse_jobs("EPSON", &two).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(titles, ["Lustre - 2 photos on a4", "Letter (draft) = final"]);
+        assert!(parse_jobs("EPSON", " 72 bytes in response\n        status-code = client-error-not-found (gone)\n").is_empty());
+    }
+
+    #[test]
+    fn printers_that_are_on() {
+        let list = "network dnssd://EPSON%20L8050%20Series._pdl-datastream._tcp.local./\ndirect usb://EPSON/L8050?serial=123\n";
+        assert!(lists_device(list, "dnssd://EPSON%20L8050%20Series._pdl-datastream._tcp.local./?bidi"));
+        assert!(lists_device(list, "usb://EPSON/L8050?serial=123"));
+        assert!(!lists_device(list, "dnssd://EPSON%20L8050%20Series%20(2)._pdl-datastream._tcp.local./?bidi"));
+        assert!(!lists_device("", "usb://EPSON/L8050"));
     }
 
     #[test]
@@ -571,7 +730,9 @@ mod tests {
         assert_eq!(p.options.get("EPIJ_Qual").map(String::as_str), Some("306"));
         assert_eq!(p.options.get("Resolution").map(String::as_str), Some("720x720dpi"));
         assert_eq!(p.options.get("APCustomColorMatchingProfile").map(String::as_str), Some("AdobeRGB"));
-        assert!((p.dpi - 720.0 * 1.06).abs() < 0.01, "renders 1:1 with the enlarged page, got {}", p.dpi);
+        assert_eq!(p.dpi, 720.0);
+        let mount = p.mount.expect("makes up for the driver's enlargement, so the photo keeps its edges");
+        assert_eq!((mount.w, mount.h, mount.page_mm), (3053, 4579, (101.6, 152.4)));
         assert!(!p.options.contains_key("Bogus"));
         assert!(p.warnings.is_empty());
     }
@@ -617,13 +778,16 @@ mod tests {
     fn disc_plan_switches_tray_and_back() {
         let doc = Doc { mode: Mode::Disc, ..Default::default() };
         let p = plan(&epson(), &doc, &BTreeMap::new(), Colors::Printer);
-        assert_eq!(p.options.get("PageSize").map(String::as_str), Some("EPCD"));
+        assert_eq!(p.options.get("PageSize").map(String::as_str), Some("A4.ManuCDR"));
         assert_eq!(p.options.get("EPIJ_PSrc").map(String::as_str), Some("25"));
         assert_eq!(p.options.get("EPIJ_FdSo").map(String::as_str), Some("2"));
         assert_eq!(p.options.get("EPIJ_Medi").map(String::as_str), Some("26"));
         assert_eq!(p.options.get("EPIJ_Size").map(String::as_str), Some("43"));
         assert_eq!(p.options.get("EPIJ_Qual").map(String::as_str), Some("306"), "the only quality for discs");
         assert_eq!(p.options.get("Resolution").map(String::as_str), Some("720x720dpi"));
+        let mount = p.mount.expect("the disc has its place on the tray's page");
+        assert_eq!((mount.x, mount.y, mount.w, mount.h), (423, 211, 5952, 8418));
+        assert_eq!(epson::disc_centre((120.0, 120.0)), (60.0, 60.0), "some drivers have a page the size of the disc");
 
         // Back to photos with stale disc choices remembered: they get reset.
         let photos = Doc::default();

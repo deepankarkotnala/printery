@@ -34,13 +34,10 @@ const MIN_VISIBLE_MM: f32 = 10.0;
 /// Slack for comparing positions, well below what a printer can resolve.
 const EPS: f32 = 0.05;
 
-/// Width and height of the paper the way the printer feeds it.
+/// Width and height of the paper the way the printer feeds it, or of the disc.
 pub fn paper_size(doc: &Doc) -> Result<(f32, f32), String> {
     match doc.mode {
-        Mode::Disc => {
-            let [w, h] = doc.disc_page_mm.unwrap_or([paper::DISC_PAGE_MM, paper::DISC_PAGE_MM]);
-            Ok((w, h))
-        }
+        Mode::Disc => Ok((paper::DISC_MM, paper::DISC_MM)),
         Mode::Photos => paper::find(&doc.paper)
             .map(|p| (p.w_mm, p.h_mm))
             .ok_or_else(|| format!("Unknown paper size '{}'", doc.paper)),

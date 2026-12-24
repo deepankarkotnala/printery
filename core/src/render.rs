@@ -6,6 +6,7 @@ use crate::develop::{detail, detail_reach_mm, Maps, Place, Recipe};
 use crate::imaging::{resize_region, SourceImage};
 use crate::layout::{self, Rect};
 use crate::model::{parse_color, Doc, Fit, Mode, Photo, TextStyle, DISC_INNER_RANGE, DISC_OUTER_RANGE};
+use crate::paper::DISC_MM;
 use crate::text::{draw_text, Fonts, TextPath};
 use image::{imageops, GenericImageView, Rgb};
 use serde::Serialize;
@@ -79,7 +80,6 @@ pub type Source<'a> = dyn FnMut(&Photo) -> Result<SourceImage, String> + 'a;
 const WHITE: Rgb<u16> = Rgb([65535; 3]);
 const TRAY: [u8; 3] = [214, 217, 224];
 const DISC_SILVER: [u8; 3] = [238, 240, 244];
-const DISC_DIAMETER_MM: f32 = 120.0;
 const DISC_HOLE_MM: f32 = 15.0;
 
 pub fn render_page(doc: &Doc, page: usize, opts: &RenderOptions, src: &mut Source, fonts: &mut Fonts) -> Result<Rendered, String> {
@@ -141,16 +141,21 @@ struct Placed {
     ppi: f32,
 }
 
-/// Draws `photo` into the pixel box `cell`, which is then turned by `tilt` degrees.
-fn draw_photo(canvas: &mut Rgb16, s: &SourceImage, photo: &Photo, cell: PixelBox, tilt: f32, auto_rotate: bool, opts: &RenderOptions) -> Placed {
-    let img = &*s.img;
-    let (iw, ih) = (img.width() as f64, img.height() as f64);
+/// How a photo lies in its frame.
+struct Framing {
+    /// Quarter turns, in degrees.
+    rot: i32,
+    /// The part of the frame that the photo covers.
+    target: PixelBox,
+    /// The part of the turned photo that shows: x, y, width, height.
+    crop: (f64, f64, f64, f64),
+}
+
+fn frame(photo: &Photo, (iw, ih): (f64, f64), cell: PixelBox, auto_rotate: bool) -> Framing {
     let (cell_w, cell_h) = (cell.w as f64, cell.h as f64);
     let rot = layout::final_rotation(photo.rotation, auto_rotate, (iw, ih), (cell_w, cell_h));
     let (rw, rh) = if rot % 180 == 0 { (iw, ih) } else { (ih, iw) };
-    let proxy_scale = s.orig_w.max(s.orig_h) as f64 / iw.max(ih);
-
-    let (target, (x, y, w, h)) = match photo.fit {
+    let (target, crop) = match photo.fit {
         Fit::Fill => {
             let aspect = cell_w / cell_h;
             let (mut w, mut h) = if rw / rh > aspect { (rh * aspect, rh) } else { (rw, rw / aspect) };
@@ -169,6 +174,31 @@ fn draw_photo(canvas: &mut Rgb16, s: &SourceImage, photo: &Photo, cell: PixelBox
             (at, (0.0, 0.0, rw, rh))
         }
     };
+    Framing { rot, target, crop }
+}
+
+/// How many pixels per inch every print on every sheet gets from its photo, as (index of the
+/// photo, resolution). `sizes` has the photos' widths and heights in pixels.
+pub fn resolutions(doc: &Doc, sizes: &[[u32; 2]]) -> Result<Vec<(usize, f32)>, String> {
+    const DPI: f32 = 300.0; // only for rounding
+    let mut out = Vec::new();
+    for page in 0..layout::page_count(doc) {
+        for cell in layout::photo_page(doc, page)?.cells {
+            let Some(&[w, h]) = sizes.get(cell.photo).filter(|s| s[0] > 0 && s[1] > 0) else { continue };
+            let auto_rotate = doc.auto_rotate && cell.item.is_none();
+            let f = frame(&layout::shown(doc, &cell), (w as f64, h as f64), PixelBox::new(&cell.rect, DPI), auto_rotate);
+            out.push((cell.photo, (f.crop.2 / f.target.w as f64) as f32 * DPI));
+        }
+    }
+    Ok(out)
+}
+
+/// Draws `photo` into the pixel box `cell`, which is then turned by `tilt` degrees.
+fn draw_photo(canvas: &mut Rgb16, s: &SourceImage, photo: &Photo, cell: PixelBox, tilt: f32, auto_rotate: bool, opts: &RenderOptions) -> Placed {
+    let (iw, ih) = (s.img.width() as f64, s.img.height() as f64);
+    let Framing { rot, target, crop: (x, y, w, h) } = frame(photo, (iw, ih), cell, auto_rotate);
+    let (rw, rh) = if rot % 180 == 0 { (iw, ih) } else { (ih, iw) };
+    let proxy_scale = s.orig_w.max(s.orig_h) as f64 / iw.max(ih);
     let recipe = Recipe::new(&photo.adjust);
     let piece = Piece {
         photo,
@@ -463,7 +493,7 @@ fn render_disc(doc: &Doc, opts: &RenderOptions, src: &mut Source, fonts: &mut Fo
     }
 
     // Keep only the printable ring; everything else gets no ink.
-    let (r_disc, r_hole) = (px(DISC_DIAMETER_MM / 2.0, dpi), px(DISC_HOLE_MM / 2.0, dpi));
+    let (r_disc, r_hole) = (px(DISC_MM / 2.0, dpi), px(DISC_HOLE_MM / 2.0, dpi));
     let (silver, tray) = (ink(DISC_SILVER), ink(TRAY));
     for (x, y, p) in canvas.enumerate_pixels_mut() {
         let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
@@ -645,6 +675,21 @@ mod tests {
             let diff: u32 = a.pixels().zip(b.pixels()).map(|(p, q)| small(p[0]).abs_diff(small(q[0])) + small(p[1]).abs_diff(small(q[1]))).max().unwrap();
             assert!(diff <= 6, "rotation {rot}: max diff {diff}");
         }
+    }
+
+    #[test]
+    fn resolution_of_every_print() {
+        // 600 × 900 pixels on 100 × 150 mm, once whole and once cropped to a quarter.
+        let at = |page, zoom| Placement { page, w: 100.0, h: 150.0, zoom, ..Default::default() };
+        let d = free(vec![at(0, 1.0), at(1, 2.0)]);
+        let found = resolutions(&d, &[[600, 900]]).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!((found[0].1 - 152.4).abs() < 0.3 && (found[1].1 - 76.2).abs() < 0.3, "{found:?}");
+        // The same number as the page itself comes up with.
+        let mut src = |_: &Photo| Ok(gradient(600, 900));
+        let page = render_page(&d, 0, &opts(300.0), &mut src, &mut Fonts::default()).unwrap();
+        assert!((page.cells[0].ppi - found[0].1).abs() < 0.3);
+        assert!(resolutions(&d, &[[0, 0]]).unwrap().is_empty(), "nothing to say about a photo that can't be opened");
     }
 
     #[test]
