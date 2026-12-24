@@ -8,10 +8,11 @@ use crate::render::{self, RenderOptions};
 use crate::text::Fonts;
 use std::path::Path;
 
-/// Epson inkjets work on a 360 dpi grid; rendering at that density avoids resampling.
+/// Density for PDFs that aren't going to a known driver mode. Prints on an Epson use
+/// [`crate::cups::Plan::dpi`] instead: photo modes work from a 720 dpi raster.
 pub const PRINT_DPI: f32 = 360.0;
 
-pub fn build_pdf(doc: &Doc, fonts: &mut Fonts) -> Result<Vec<u8>, String> {
+pub fn build_pdf(doc: &Doc, fonts: &mut Fonts, dpi: f32) -> Result<Vec<u8>, String> {
     if doc.mode == crate::model::Mode::Photos && layout::slots(doc).is_empty() {
         return Err("Add at least one photo (with copies > 0) first.".into());
     }
@@ -32,7 +33,7 @@ pub fn build_pdf(doc: &Doc, fonts: &mut Fonts) -> Result<Vec<u8>, String> {
         Ok(img)
     };
 
-    let opts = RenderOptions { dpi: PRINT_DPI, preview: false, hq: true };
+    let opts = RenderOptions { dpi, preview: false, hq: true };
     let mut pages = Vec::new();
     for page in 0..layout::page_count(doc) {
         let r = render::render_page(doc, page, &opts, &mut src, fonts)?;

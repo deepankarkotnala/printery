@@ -4,6 +4,7 @@
 //! (CUPS), so the installed Epson driver or AirPrint does the device talk.
 
 pub mod cups;
+pub mod epson;
 pub mod imaging;
 pub mod job;
 pub mod layout;

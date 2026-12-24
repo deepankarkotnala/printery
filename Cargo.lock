@@ -1874,6 +1874,7 @@ dependencies = [
  "fast_image_resize",
  "image",
  "jpeg-encoder",
+ "plist",
  "qcms",
  "serde",
  "serde_json",

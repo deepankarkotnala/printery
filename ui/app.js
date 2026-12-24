@@ -498,7 +498,7 @@ function printerSection() {
   if (r.source && !disc && (opt(r.source)?.choices.length ?? 0) > 1) html += optRow('Paper source', r.source, r.source, false);
   html += '<div id="planWarnings"></div>';
 
-  const managed = new Set(['PageSize', 'PageRegion', r.media_type, r.quality, r.source, r.page_setup, r.size_aux].filter(Boolean));
+  const managed = new Set([...(d.managed || []), r.media_type, r.quality, r.source].filter(Boolean));
   const groups = {};
   d.options.filter(o => !managed.has(o.key) && o.choices.length > 1).forEach(o => (groups[o.group] ||= []).push(o));
   html += `<details class="advanced" ${S.advOpen ? 'open' : ''}><summary>All driver settings</summary>
@@ -519,12 +519,23 @@ function renderInspector() {
   syncPrinterValues();
 }
 
+/** The qualities the driver has for a paper type; all of them if it doesn't say. */
+function qualityItems(media) {
+  const available = S.details?.qualities?.[media];
+  return (opt(S.details?.roles.quality)?.choices || [])
+    .filter(c => !available || available.includes(c.key))
+    .map(c => ({ value: c.key, label: c.label }));
+}
+
 function syncPrinterValues() {
   const planned = S.plan?.options || {};
   const eff = effectiveOptions();
+  const roles = S.details?.roles || {};
+  const value = k => planned[k] ?? eff[k] ?? opt(k)?.default;
   $$('select[data-opt]').forEach(sel => {
     const k = sel.dataset.opt;
-    const v = planned[k] ?? eff[k] ?? opt(k)?.default;
+    if (k === roles.quality) sel.innerHTML = options(qualityItems(value(roles.media_type)));
+    const v = value(k);
     if (v != null) sel.value = v;
   });
   const w = $('#planWarnings');

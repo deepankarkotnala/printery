@@ -17,10 +17,12 @@
     name: 'EPSON_L8050_Series', nickname: 'EPSON L8050 Series', source: 'ppd', sizes: [], disc: true, disc_page_mm: [120, 120],
     roles: { media_type: 'EPIJ_Medi', quality: 'EPIJ_Qual', source: 'EPIJ_FdSo', page_setup: 'EPIJ_PSrc', size_aux: 'EPIJ_Size' },
     papers: PAPERS,
+    managed: ['PageSize', 'PageRegion', 'EPIJ_PSrc', 'EPIJ_Size'],
+    qualities: { 0: ['302', '303', '304'], 12: ['305', '306'], 92: ['305', '306'], 13: ['308', '305', '306'], 15: ['308', '305', '306'], 145: ['308', '305', '306'], 26: ['306'] },
     options: [
       { key: 'EPIJ_PSrc', label: 'Page Setup', group: 'Epson', default: '2', choices: choices([['2', 'Standard'], ['3', 'Borderless'], ['25', 'CD/DVD']]) },
-      { key: 'EPIJ_Medi', label: 'Media Type', group: 'Epson', default: '0', choices: choices([['0', 'Plain Paper'], ['92', 'Epson Premium Photo Paper Glossy'], ['15', 'Epson Ultra Glossy'], ['12', 'Epson Premium Photo Paper Semi-Gloss'], ['13', 'Epson Matte'], ['93', 'CD/DVD'], ['145', 'CD/DVD Premium Surface']]) },
-      { key: 'EPIJ_Qual', label: 'Print Quality', group: 'Epson', default: '303', choices: choices([['302', 'Economy'], ['303', 'Normal'], ['305', 'Fine'], ['307', 'Best Quality']]) },
+      { key: 'EPIJ_Medi', label: 'Media Type', group: 'Epson', default: '0', choices: choices([['0', 'Plain paper'], ['12', 'Epson Matte'], ['92', 'Epson Ultra Glossy'], ['13', 'Epson Premium Glossy'], ['15', 'Epson Premium Semigloss'], ['145', 'Photo Paper Glossy'], ['26', 'Disc Label']]) },
+      { key: 'EPIJ_Qual', label: 'Print Quality', group: 'Epson', default: '303', choices: choices([['302', 'Economy'], ['303', 'Normal'], ['308', 'Draft'], ['304', 'Fine'], ['305', 'Quality'], ['306', 'High Quality']]) },
       { key: 'EPIJ_FdSo', label: 'Paper Source', group: 'Epson', default: '11', choices: choices([['11', 'Rear Paper Feed'], ['2', 'CD/DVD Tray']]) },
       { key: 'EPIJ_Ink_', label: 'Grayscale', group: 'Color', default: '1', choices: choices([['1', 'Color'], ['0', 'Black/Grayscale']]) },
       { key: 'EPIJ_CMat', label: 'Color Settings', group: 'Color', default: '0', choices: choices([['0', 'EPSON Color Controls'], ['1', 'ColorSync'], ['3', 'Off (No Color Adjustment)']]) },
@@ -149,15 +151,19 @@
           { text: 'Family holiday photos', style: 'arc_bottom', font: 'sans', bold: false, size_pt: 10, color: '#ffffff', position: 0.58 },
         ] },
       },
-      printer: 'EPSON_L8050_Series', userOpts: { EPSON_L8050_Series: { EPIJ_Qual: '307' } }, copies: 1,
+      printer: 'EPSON_L8050_Series', userOpts: { EPSON_L8050_Series: { EPIJ_Qual: '306' } }, copies: 1,
     } : null,
     papers: () => PAPERS,
     list_printers: () => [{ name: 'EPSON_L8050_Series', description: 'EPSON L8050 Series', is_default: true, state: 'idle' }],
     printer_details: () => DETAILS,
-    plan_options: ({ doc, options }) => ({
-      options: Object.assign({ PageSize: doc.mode === 'disc' ? 'EPCD' : 'EPKG', EPIJ_PSrc: doc.mode === 'disc' ? '25' : doc.layout === 'borderless' ? '3' : '2' }, options, doc.mode === 'disc' ? { EPIJ_Medi: '93', EPIJ_FdSo: '2' } : {}),
-      page_size: 'EPKG', warnings: [],
-    }),
+    plan_options: ({ doc, options }) => {
+      const disc = doc.mode === 'disc';
+      const o = Object.assign({ PageSize: disc ? 'EPCD' : 'EPKG', EPIJ_PSrc: disc ? '25' : doc.layout === 'borderless' ? '3' : '2' }, options, disc ? { EPIJ_Medi: '26', EPIJ_FdSo: '2' } : {});
+      // Like the real planner: a quality this paper doesn't have becomes its best one.
+      const available = DETAILS.qualities[o.EPIJ_Medi ?? '0'];
+      if (!available.includes(o.EPIJ_Qual ?? '303')) o.EPIJ_Qual = available.at(-1);
+      return { options: o, page_size: 'EPKG', warnings: [] };
+    },
     load_photos: ({ paths }) => paths.map(path => {
       DIMS[path] = DIMS[path] || [4032, 3024];
       return { path, name: path.split('/').pop(), width: 4032, height: 3024, thumb: thumb(path), error: null };

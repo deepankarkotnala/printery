@@ -2,6 +2,8 @@
 //! tools — `lpstat`, `lpoptions`, `lp` — which ship with every Mac. No private
 //! APIs, no Epson code: the installed Epson driver (or AirPrint) does the rest.
 
+use crate::epson;
+use crate::job::PRINT_DPI;
 use crate::model::{Doc, Mode};
 use crate::paper::{self, Paper};
 use crate::ppd::{self, PageSize, Ppd, PpdOption};
@@ -106,20 +108,26 @@ pub fn load_ppd(printer: &str) -> (Ppd, OptionSource) {
         .chain([format!("/etc/cups/ppd/{printer}.ppd"), format!("/private/etc/cups/ppd/{printer}.ppd")]);
     for f in files {
         if let Ok(bytes) = std::fs::read(&f) {
-            return (ppd::parse(&ppd::decode_bytes(&bytes)), OptionSource::Ppd);
+            return (parse_ppd(&bytes), OptionSource::Ppd);
         }
     }
     // cupsd also serves every queue's PPD on localhost.
     let url = format!("http://localhost:631/printers/{}.ppd", url_path(printer));
     if let Ok(out) = Command::new(tool("curl")).args(["-fsS", "--max-time", "3", &url]).output() {
         if out.status.success() && out.stdout.starts_with(b"*PPD-Adobe") {
-            return (ppd::parse(&ppd::decode_bytes(&out.stdout)), OptionSource::Ppd);
+            return (parse_ppd(&out.stdout), OptionSource::Ppd);
         }
     }
     match run("lpoptions", &["-p", printer, "-l"]) {
         Ok(t) if !t.trim().is_empty() => (ppd::parse_lpoptions(&t), OptionSource::Lpoptions),
         _ => (Ppd::default(), OptionSource::None),
     }
+}
+
+fn parse_ppd(bytes: &[u8]) -> Ppd {
+    let mut ppd = ppd::parse(&ppd::decode_bytes(bytes));
+    ppd.modes = ppd.machine_data.as_deref().and_then(epson::read_modes).unwrap_or_default();
+    ppd
 }
 
 fn url_path(s: &str) -> String {
@@ -185,6 +193,10 @@ pub struct PrinterDetails {
     pub options: Vec<PpdOption>,
     pub sizes: Vec<PageSize>,
     pub roles: Roles,
+    /// Options the app decides itself, so the UI doesn't offer them.
+    pub managed: Vec<String>,
+    /// Paper type → qualities the driver has for it (empty if it doesn't say).
+    pub qualities: BTreeMap<String, Vec<String>>,
     pub papers: Vec<PaperSupport>,
     pub disc: bool,
     pub disc_page_mm: Option<[f32; 2]>,
@@ -216,6 +228,13 @@ pub fn details(name: &str, ppd: &Ppd, source: OptionSource) -> PrinterDetails {
         })
         .collect();
     let disc_size = disc_size(ppd);
+    let decided = [&roles.page_setup, &roles.size_aux].into_iter().flatten().map(String::as_str);
+    let epson_only: &[&str] = if epson::is_epson(ppd) { &epson::MANAGED } else { &[] };
+    let managed = ["PageSize", "PageRegion"].into_iter().chain(decided).chain(epson_only.iter().copied()).map(String::from).collect();
+    let mut qualities: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for m in &ppd.modes {
+        qualities.entry(m.media.clone()).or_default().push(m.quality.clone());
+    }
     PrinterDetails {
         name: name.to_string(),
         nickname: ppd.nickname.clone(),
@@ -225,6 +244,8 @@ pub fn details(name: &str, ppd: &Ppd, source: OptionSource) -> PrinterDetails {
         disc: disc_size.is_some() || has_setup(paper::is_disc_label),
         disc_page_mm: disc_size.map(|s| [s.w_mm, s.h_mm]),
         roles,
+        managed,
+        qualities,
         papers,
     }
 }
@@ -262,18 +283,21 @@ fn choose(opt: &PpdOption, pred: impl Fn(&str) -> bool) -> Option<String> {
 }
 
 /// The exact `-o key=value` options for a job.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Plan {
     pub options: BTreeMap<String, String>,
     /// Driver page size used (also preselected in the macOS print dialog).
     pub page_size: Option<String>,
+    /// Density to render the page at, so one pixel here is one pixel in the driver.
+    pub dpi: f32,
     pub warnings: Vec<String>,
 }
 
 /// Starts from the user's choices and sets everything the document dictates
-/// (paper size, borderless, CD/DVD tray) so the two can't disagree.
+/// (paper size, borderless, CD/DVD tray) so the two can't disagree, then the
+/// resolution and colour settings the driver needs for that paper.
 pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>) -> Plan {
-    let mut plan = Plan::default();
+    let mut plan = Plan { options: BTreeMap::new(), page_size: None, dpi: PRINT_DPI, warnings: Vec::new() };
     let opts = &mut plan.options;
     for (k, v) in user {
         if ppd.option(k).is_some_and(|o| o.choice(v).is_some()) {
@@ -364,6 +388,13 @@ pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>) -> Plan {
         } else if !disc && current_is_disc {
             opts.insert(o.key.clone(), o.default.clone());
         }
+    }
+
+    epson::complete(ppd, user, borderless, opts);
+    if epson::is_epson(ppd) {
+        let resolution = opts.get("Resolution").and_then(|r| epson::dpi(r)).unwrap_or(PRINT_DPI);
+        // The driver enlarges borderless pages; rendering for that avoids a second resampling.
+        plan.dpi = resolution * size.map_or(1.0, |s| s.borderless_scale);
     }
     plan
 }
@@ -458,14 +489,17 @@ mod tests {
         let doc = Doc { paper: "4x6".into(), layout: Layout::Borderless, ..Default::default() };
         let mut user = BTreeMap::new();
         user.insert("EPIJ_Medi".to_string(), "92".to_string());
-        user.insert("EPIJ_Qual".to_string(), "307".to_string());
+        user.insert("EPIJ_Qual".to_string(), "306".to_string());
         user.insert("Bogus".to_string(), "1".to_string());
         let p = plan(&epson(), &doc, &user);
         assert_eq!(p.options.get("PageSize").map(String::as_str), Some("EPKG.NMgn"));
         assert_eq!(p.options.get("EPIJ_PSrc").map(String::as_str), Some("3"));
         assert_eq!(p.options.get("EPIJ_Size").map(String::as_str), Some("74"));
         assert_eq!(p.options.get("EPIJ_Medi").map(String::as_str), Some("92"));
-        assert_eq!(p.options.get("EPIJ_Qual").map(String::as_str), Some("307"));
+        assert_eq!(p.options.get("EPIJ_Qual").map(String::as_str), Some("306"));
+        assert_eq!(p.options.get("Resolution").map(String::as_str), Some("720x720dpi"));
+        assert_eq!(p.options.get("APCustomColorMatchingProfile").map(String::as_str), Some("AdobeRGB"));
+        assert!((p.dpi - 720.0 * 1.06).abs() < 0.01, "renders 1:1 with the enlarged page, got {}", p.dpi);
         assert!(!p.options.contains_key("Bogus"));
         assert!(p.warnings.is_empty());
     }
@@ -478,6 +512,8 @@ mod tests {
         assert_eq!(p.options.get("PageRegion").map(String::as_str), Some("A4"));
         assert_eq!(p.options.get("EPIJ_PSrc").map(String::as_str), Some("2"));
         assert_eq!(p.options.get("EPIJ_Size").map(String::as_str), Some("1"));
+        assert_eq!(p.options.get("EPIJ_Bdls").map(String::as_str), Some("0"));
+        assert_eq!(p.dpi, 360.0, "plain paper, normal quality");
     }
 
     #[test]
@@ -487,8 +523,10 @@ mod tests {
         assert_eq!(p.options.get("PageSize").map(String::as_str), Some("EPCD"));
         assert_eq!(p.options.get("EPIJ_PSrc").map(String::as_str), Some("25"));
         assert_eq!(p.options.get("EPIJ_FdSo").map(String::as_str), Some("2"));
-        assert_eq!(p.options.get("EPIJ_Medi").map(String::as_str), Some("93"));
+        assert_eq!(p.options.get("EPIJ_Medi").map(String::as_str), Some("26"));
         assert_eq!(p.options.get("EPIJ_Size").map(String::as_str), Some("43"));
+        assert_eq!(p.options.get("EPIJ_Qual").map(String::as_str), Some("306"), "the only quality for discs");
+        assert_eq!(p.options.get("Resolution").map(String::as_str), Some("720x720dpi"));
 
         // Back to photos with stale disc choices remembered: they get reset.
         let photos = Doc::default();
@@ -508,11 +546,13 @@ mod tests {
         assert!(!letter.supported);
         let d5x7 = d.papers.iter().find(|p| p.id == "5x7").unwrap();
         assert!(!d5x7.supported, "only sizes with a PageSize entry count");
+        assert!(d.managed.iter().any(|k| k == "Resolution"));
     }
 
     #[test]
     fn no_driver_info_means_custom_media() {
         let p = plan(&Ppd::default(), &Doc::default(), &BTreeMap::new());
         assert_eq!(p.options.get("media").map(String::as_str), Some("Custom.101.6x152.4mm"));
+        assert_eq!(p.dpi, PRINT_DPI);
     }
 }

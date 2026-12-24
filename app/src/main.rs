@@ -59,8 +59,8 @@ impl AppState {
         d
     }
 
-    fn build_pdf(&self, doc: &Doc) -> Res<Vec<u8>> {
-        job::build_pdf(doc, &mut lock(&self.fonts))
+    fn build_pdf(&self, doc: &Doc, dpi: f32) -> Res<Vec<u8>> {
+        job::build_pdf(doc, &mut lock(&self.fonts), dpi)
     }
 }
 
@@ -234,7 +234,7 @@ struct PrintResult {
 async fn print_doc(state: State<'_, AppState>, doc: Doc, request: PrintRequest) -> Res<PrintResult> {
     let (ppd, _) = state.driver(&request.printer, false);
     let plan = cups::plan(&ppd, &doc, &request.options);
-    let pdf = state.build_pdf(&doc)?;
+    let pdf = state.build_pdf(&doc, plan.dpi)?;
     let file = temp_pdf();
     std::fs::write(&file, pdf).map_err(|e| format!("Could not write the print file: {e}"))?;
     // `lp` has transferred the file to the print queue by the time it returns.
@@ -248,9 +248,12 @@ async fn print_doc(state: State<'_, AppState>, doc: Doc, request: PrintRequest) 
 async fn print_dialog(app: AppHandle, state: State<'_, AppState>, doc: Doc, printer: Option<String>, options: BTreeMap<String, String>) -> Res<bool> {
     #[cfg(target_os = "macos")]
     {
-        let page_size = match &printer {
-            Some(p) => cups::plan(&state.driver(p, false).0, &doc, &options).page_size,
-            None => None,
+        let (page_size, dpi) = match &printer {
+            Some(p) => {
+                let plan = cups::plan(&state.driver(p, false).0, &doc, &options);
+                (plan.page_size, plan.dpi)
+            }
+            None => (None, job::PRINT_DPI),
         };
         // NSPrinter knows printers by their display name; try that, then the queue name.
         let names: Vec<String> = match &printer {
@@ -260,7 +263,7 @@ async fn print_dialog(app: AppHandle, state: State<'_, AppState>, doc: Doc, prin
             }
             None => Vec::new(),
         };
-        let pdf = state.build_pdf(&doc)?;
+        let pdf = state.build_pdf(&doc, dpi)?;
         let file = temp_pdf();
         std::fs::write(&file, pdf).map_err(|e| format!("Could not write the print file: {e}"))?;
         let result = macos::print_with_panel(&app, file.clone(), names, page_size, job::page_size_pt(&doc)?, job_title(&doc));
@@ -287,7 +290,7 @@ async fn export_pdf(app: AppHandle, state: State<'_, AppState>, doc: Doc) -> Res
         return Ok(None);
     };
     let path = target.into_path().map_err(|e| e.to_string())?;
-    let pdf = state.build_pdf(&doc)?;
+    let pdf = state.build_pdf(&doc, job::PRINT_DPI)?;
     std::fs::write(&path, pdf).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
     Ok(Some(path.to_string_lossy().into_owned()))
 }
