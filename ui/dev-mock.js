@@ -10,7 +10,7 @@
     ['8x10', '8 × 10 in (20 × 25 cm)', 203.2, 254, true], ['a4', 'A4 (210 × 297 mm)', 210, 297, false],
     ['letter', 'Letter (8.5 × 11 in)', 215.9, 279.4, false], ['a5', 'A5 (148 × 210 mm)', 148, 210, false],
     ['a6', 'A6 (105 × 148 mm)', 105, 148, true],
-  ].map(([id, name, w, h, photo]) => ({ id, name, w, h, photo, supported: id !== 'letter', borderless: true, margin_mm: 3 }));
+  ].map(([id, name, w_mm, h_mm, photo]) => ({ id, name, w_mm, h_mm, photo, supported: id !== 'letter', borderless: true, margin_mm: 3 }));
 
   const choices = list => list.map(([key, label]) => ({ key, label }));
   const DETAILS = {
@@ -59,25 +59,75 @@
     return out;
   }
 
+  const pageSize = doc => {
+    const { w_mm, h_mm } = PAPERS.find(p => p.id === doc.paper);
+    return doc.landscape ? [h_mm, w_mm] : [w_mm, h_mm];
+  };
+
+  /** Every print on every sheet. */
+  function printsOf(doc) {
+    if (doc.layout === 'free') return doc.placements;
+    const rects = cellsFor(doc, ...pageSize(doc));
+    return doc.photos.flatMap((p, i) => Array(p.copies).fill(i))
+      .map((photo, k) => ({ photo, page: Math.floor(k / rects.length), tilt: 0, rotation: 0, zoom: 1, cx: 0.5, cy: 0.5, ...rects[k % rects.length] }));
+  }
+
+  /** Does what core/src/layout.rs does, less thoroughly. */
+  function arrange({ doc, aspects, moves }) {
+    if (doc.layout !== 'free') return printsOf(doc);
+    const [w, h] = pageSize(doc), m = 3, left = doc.photos.map(p => p.copies);
+    const out = doc.placements.filter(p => left[p.photo]-- > 0).map(p => ({ ...p }));
+    const inside = p => p.x > -0.1 && p.y > -0.1 && p.x + p.w < w + 0.1 && p.y + p.h < h + 0.1;
+    const stays = p => moves === 'lost' || (moves === 'outside' && inside(p));
+    const placed = out.filter(stays);
+    const place = p => {
+      const free = q => p.x + p.w + m < q.x + 0.1 || q.x + q.w + m < p.x + 0.1 || p.y + p.h + m < q.y + 0.1 || q.y + q.h + m < p.y + 0.1;
+      const starts = after => [m, ...after].sort((a, b) => a - b);
+      for (p.page = 0; ; p.page++) {
+        const here = placed.filter(q => q.page === p.page);
+        for (p.y of starts(here.map(q => q.y + q.h + m))) {
+          for (p.x of starts(here.map(q => q.x + q.w + m))) {
+            if (!here.length || (p.x + p.w < w - m + 0.1 && p.y + p.h < h - m + 0.1 && here.every(free))) { placed.push(p); return; }
+          }
+        }
+      }
+    };
+    out.filter(p => !stays(p)).forEach(place);
+    doc.photos.forEach((photo, i) => {
+      for (let n = out.filter(p => p.photo === i).length; n < photo.copies; n++) {
+        const width = Math.min(aspects[i] < 1 ? 100 : 150, w - 2 * m, (h - 2 * m) * aspects[i]);
+        const twin = out.filter(p => p.photo === i).pop();
+        const p = { photo: i, w: width, h: width / aspects[i], tilt: 0, rotation: 0, zoom: 1, cx: 0.5, cy: 0.5, ...twin };
+        place(p);
+        out.push(p);
+      }
+    });
+    return out;
+  }
+
   function preview({ doc, page, max_px }) {
     if (doc.mode === 'disc') return discPreview(doc, max_px);
-    const paper = PAPERS.find(p => p.id === doc.paper);
-    const [w, h] = [paper.w, paper.h];
+    const [w, h] = pageSize(doc);
     const s = Math.min(max_px, 1400) / Math.max(w, h);
     const cv = canvas(w * s, h * s), ctx = cv.getContext('2d');
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
-    const slots = doc.photos.flatMap((p, i) => Array(p.copies).fill(i));
-    const rects = cellsFor(doc, w, h);
-    const pages = Math.max(1, Math.ceil(slots.length / rects.length));
+    const prints = printsOf(doc).map((p, i) => ({ ...p, item: doc.layout === 'free' ? i : null }));
+    const pages = Math.max(1, ...prints.map(p => p.page + 1));
     page = Math.min(page, pages - 1);
-    const cells = [];
-    slots.slice(page * rects.length, (page + 1) * rects.length).forEach((idx, k) => {
-      const r = rects[k];
+    const cells = prints.filter(p => p.page === page).map(p => {
+      const { path, adjust } = doc.photos[p.photo];
+      const [pw, ph] = p.rotation % 180 ? [p.h * s, p.w * s] : [p.w * s, p.h * s];
       ctx.save();
-      if (doc.photos[idx].adjust.grayscale) ctx.filter = 'grayscale(1)';
-      paintPhoto(ctx, doc.photos[idx].path, r.x * s, r.y * s, r.w * s, r.h * s);
+      ctx.translate((p.x + p.w / 2) * s, (p.y + p.h / 2) * s);
+      ctx.rotate((p.tilt + p.rotation) * Math.PI / 180);
+      ctx.globalAlpha = 1 - adjust.transparency / 100;
+      if (adjust.grayscale || adjust.sepia) ctx.filter = adjust.sepia ? 'sepia(1)' : 'grayscale(1)';
+      paintPhoto(ctx, path, -pw / 2, -ph / 2, pw, ph);
       ctx.restore();
-      cells.push({ x: r.x / w, y: r.y / h, w: r.w / w, h: r.h / h, target: { kind: 'photo', index: idx }, crop_w: 0.8, crop_h: 1, cx: 0.5, cy: 0.5, ppi: idx === 3 ? 118 : 400 });
+      return {
+        x: p.x / w, y: p.y / h, w: p.w / w, h: p.h / h, tilt: p.tilt, item: p.item, size_mm: [p.w, p.h],
+        target: { kind: 'photo', index: p.photo }, crop_w: 0.8, crop_h: 1, cx: p.cx, cy: p.cy, ppi: p.photo === 3 ? 118 : 400,
+      };
     });
     return { pages, page, w_mm: w, h_mm: h, image: cv.toDataURL('image/jpeg', 0.9), cells };
   }
@@ -169,6 +219,7 @@
       return { path, name: path.split('/').pop(), width: 4032, height: 3024, thumb: thumb(path), error: null };
     }),
     pick_photos: () => demoPhotos.slice(0, 3),
+    arrange,
     render_preview: preview,
     print_doc: () => ({ job_id: 'EPSON_L8050_Series-42', options: {}, warnings: [] }),
     job_active: () => false,

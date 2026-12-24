@@ -6,7 +6,8 @@ mod macos;
 
 use lustre_core::cups::{self, OptionSource, Plan, PrinterDetails, PrinterInfo};
 use lustre_core::imaging::{self, ProxyCache, SourceImage};
-use lustre_core::model::{Doc, Mode};
+use lustre_core::job::Target;
+use lustre_core::model::{Doc, Mode, Placement};
 use lustre_core::ppd::Ppd;
 use lustre_core::render::{self, CellInfo, RenderOptions};
 use lustre_core::text::Fonts;
@@ -59,8 +60,8 @@ impl AppState {
         d
     }
 
-    fn build_pdf(&self, doc: &Doc, dpi: f32) -> Res<Vec<u8>> {
-        job::build_pdf(doc, &mut lock(&self.fonts), dpi)
+    fn build_pdf(&self, doc: &Doc, dpi: f32, target: Target) -> Res<Vec<u8>> {
+        job::build_pdf(doc, &mut lock(&self.fonts), dpi, target)
     }
 }
 
@@ -69,7 +70,7 @@ fn job_title(doc: &Doc) -> String {
         Mode::Disc => "Lustre - CD-DVD label".into(),
         Mode::Photos => {
             let paper = paper::find(&doc.paper).map_or(doc.paper.as_str(), |p| p.id);
-            let n = layout::slots(doc).len();
+            let n = layout::print_count(doc);
             format!("Lustre - {n} photo{} on {paper}", if n == 1 { "" } else { "s" })
         }
     }
@@ -183,6 +184,12 @@ async fn load_photos(state: State<'_, AppState>, paths: Vec<String>) -> Res<Vec<
     Ok(results.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect())
 }
 
+/// The prints of the free layout, brought in line with the photos: see [`layout::arrange`].
+#[tauri::command(rename_all = "snake_case")]
+async fn arrange(doc: Doc, aspects: Vec<f32>, moves: layout::Move) -> Res<Vec<Placement>> {
+    layout::arrange(&doc, &aspects, moves)
+}
+
 #[derive(Serialize)]
 struct Preview {
     pages: usize,
@@ -234,7 +241,7 @@ struct PrintResult {
 async fn print_doc(state: State<'_, AppState>, doc: Doc, request: PrintRequest) -> Res<PrintResult> {
     let (ppd, _) = state.driver(&request.printer, false);
     let plan = cups::plan(&ppd, &doc, &request.options);
-    let pdf = state.build_pdf(&doc, plan.dpi)?;
+    let pdf = state.build_pdf(&doc, plan.dpi, Target::Printer(plan.mount))?;
     let file = temp_pdf();
     std::fs::write(&file, pdf).map_err(|e| format!("Could not write the print file: {e}"))?;
     // `lp` has transferred the file to the print queue by the time it returns.
@@ -248,12 +255,12 @@ async fn print_doc(state: State<'_, AppState>, doc: Doc, request: PrintRequest) 
 async fn print_dialog(app: AppHandle, state: State<'_, AppState>, doc: Doc, printer: Option<String>, options: BTreeMap<String, String>) -> Res<bool> {
     #[cfg(target_os = "macos")]
     {
-        let (page_size, dpi) = match &printer {
+        let (page_size, dpi, mount) = match &printer {
             Some(p) => {
                 let plan = cups::plan(&state.driver(p, false).0, &doc, &options);
-                (plan.page_size, plan.dpi)
+                (plan.page_size, plan.dpi, plan.mount)
             }
-            None => (None, job::PRINT_DPI),
+            None => (None, job::PRINT_DPI, None),
         };
         // NSPrinter knows printers by their display name; try that, then the queue name.
         let names: Vec<String> = match &printer {
@@ -263,10 +270,10 @@ async fn print_dialog(app: AppHandle, state: State<'_, AppState>, doc: Doc, prin
             }
             None => Vec::new(),
         };
-        let pdf = state.build_pdf(&doc, dpi)?;
+        let pdf = state.build_pdf(&doc, dpi, Target::Printer(mount))?;
         let file = temp_pdf();
         std::fs::write(&file, pdf).map_err(|e| format!("Could not write the print file: {e}"))?;
-        let result = macos::print_with_panel(&app, file.clone(), names, page_size, job::page_size_pt(&doc)?, job_title(&doc));
+        let result = macos::print_with_panel(&app, file.clone(), names, page_size, job::paper_size_pt(&doc)?, job_title(&doc));
         let _ = std::fs::remove_file(&file);
         result
     }
@@ -290,7 +297,7 @@ async fn export_pdf(app: AppHandle, state: State<'_, AppState>, doc: Doc) -> Res
         return Ok(None);
     };
     let path = target.into_path().map_err(|e| e.to_string())?;
-    let pdf = state.build_pdf(&doc, job::PRINT_DPI)?;
+    let pdf = state.build_pdf(&doc, job::PRINT_DPI, Target::File)?;
     std::fs::write(&path, pdf).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
     Ok(Some(path.to_string_lossy().into_owned()))
 }
@@ -336,6 +343,7 @@ fn main() {
             job_active,
             pick_photos,
             load_photos,
+            arrange,
             render_preview,
             print_doc,
             print_dialog,

@@ -2,21 +2,54 @@
 
 use crate::imaging::{self, SourceImage};
 use crate::layout;
-use crate::model::Doc;
+use crate::model::{Doc, Mode};
 use crate::pdf::{self, PdfPage};
 use crate::render::{self, RenderOptions};
 use crate::text::Fonts;
+use image::{imageops, RgbImage};
+use serde::Serialize;
 use std::path::Path;
 
 /// Density for PDFs that aren't going to a known driver mode. Prints on an Epson use
 /// [`crate::cups::Plan::dpi`] instead: photo modes work from a 720 dpi raster.
 pub const PRINT_DPI: f32 = 360.0;
 
-pub fn build_pdf(doc: &Doc, fonts: &mut Fonts, dpi: f32) -> Result<Vec<u8>, String> {
-    if doc.mode == crate::model::Mode::Photos && layout::slots(doc).is_empty() {
+/// Where the finished pages go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    /// Into a file: the pages are the way round they were designed.
+    File,
+    /// To the printer: upright, the way the paper is fed.
+    Printer(Option<Mount>),
+}
+
+/// A page larger than the paper, for drivers that enlarge borderless pages so the ink
+/// reaches past the edges: with the paper drawn smaller to match, sizes come out exact.
+/// All in pixels; `x` and `y` are where the paper's top left corner lies.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Mount {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Mount {
+    /// The surroundings repeat the paper's outermost pixels, so a sheet that is fed a
+    /// fraction of a millimetre off doesn't get a white line along its edge.
+    fn apply(&self, paper: &RgbImage) -> RgbImage {
+        let (pw, ph) = paper.dimensions();
+        RgbImage::from_fn(self.w, self.h, |x, y| {
+            *paper.get_pixel(x.saturating_sub(self.x).min(pw - 1), y.saturating_sub(self.y).min(ph - 1))
+        })
+    }
+}
+
+pub fn build_pdf(doc: &Doc, fonts: &mut Fonts, dpi: f32, target: Target) -> Result<Vec<u8>, String> {
+    if doc.mode == Mode::Photos && layout::print_count(doc) == 0 {
         return Err("Add at least one photo (with copies > 0) first.".into());
     }
-    let (w_mm, h_mm) = layout::page_size(doc)?;
+    let (w_mm, h_mm) = if target == Target::File { layout::page_size(doc)? } else { layout::paper_size(doc)? };
     let to_pt = |mm: f32| mm / 25.4 * 72.0;
 
     // Copies of the same photo sit next to each other, so remembering the last
@@ -37,9 +70,21 @@ pub fn build_pdf(doc: &Doc, fonts: &mut Fonts, dpi: f32) -> Result<Vec<u8>, Stri
     let mut pages = Vec::new();
     for page in 0..layout::page_count(doc) {
         let r = render::render_page(doc, page, &opts, &mut src, fonts)?;
-        let (px_w, px_h) = r.image.dimensions();
+        if doc.mode == Mode::Photos && r.cells.is_empty() {
+            continue; // nothing on this sheet of a free layout
+        }
+        let mut image = r.image;
+        if let Target::Printer(mount) = target {
+            if layout::is_landscape(doc) {
+                image = imageops::rotate90(&image);
+            }
+            if let Some(m) = mount {
+                image = m.apply(&image);
+            }
+        }
+        let (px_w, px_h) = image.dimensions();
         pages.push(PdfPage {
-            jpeg: imaging::encode_jpeg(&r.image, 95, true)?,
+            jpeg: imaging::encode_jpeg(&image, 95, true)?,
             px_w,
             px_h,
             w_pt: to_pt(w_mm),
@@ -49,8 +94,41 @@ pub fn build_pdf(doc: &Doc, fonts: &mut Fonts, dpi: f32) -> Result<Vec<u8>, Stri
     Ok(pdf::write_pdf(&pages, pdf::system_srgb_profile().as_deref()))
 }
 
-/// Page size in points (for the native print dialog).
-pub fn page_size_pt(doc: &Doc) -> Result<(f64, f64), String> {
-    let (w, h) = layout::page_size(doc)?;
+/// Paper size in points (for the native print dialog).
+pub fn paper_size_pt(doc: &Doc) -> Result<(f64, f64), String> {
+    let (w, h) = layout::paper_size(doc)?;
     Ok((w as f64 / 25.4 * 72.0, h as f64 / 25.4 * 72.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Layout, Photo, Placement};
+    use image::Rgb;
+
+    #[test]
+    fn mounting_keeps_the_paper_and_continues_its_edges() {
+        let paper = RgbImage::from_fn(10, 20, |x, y| Rgb([x as u8, y as u8, 0]));
+        let page = Mount { x: 2, y: 1, w: 15, h: 24 }.apply(&paper);
+        assert_eq!(page.dimensions(), (15, 24));
+        assert_eq!(page.get_pixel(2 + 4, 1 + 7).0, [4, 7, 0]);
+        assert_eq!((page.get_pixel(0, 0).0, page.get_pixel(14, 23).0), ([0, 0, 0], [9, 19, 0]));
+    }
+
+    #[test]
+    fn printer_pages_are_upright_and_blank_sheets_are_skipped() {
+        let file = std::env::temp_dir().join("lustre-test-job.png");
+        RgbImage::from_pixel(40, 30, Rgb([200, 60, 30])).save(&file).unwrap();
+        let photo = Photo { path: file.to_string_lossy().into_owned(), copies: 2, ..Default::default() };
+        let at = |page| Placement { page, x: 10.0, y: 10.0, w: 40.0, h: 30.0, ..Default::default() };
+        let doc = Doc { layout: Layout::Free, landscape: true, photos: vec![photo], placements: vec![at(0), at(2)], ..Default::default() };
+        let pages = |target| {
+            let pdf = build_pdf(&doc, &mut Fonts::default(), 50.0, target).unwrap();
+            String::from_utf8_lossy(&pdf).matches("/MediaBox [0 0 ").count()
+                + if String::from_utf8_lossy(&pdf).contains("/MediaBox [0 0 288 432]") { 100 } else { 0 }
+        };
+        assert_eq!(pages(Target::Printer(None)), 102, "two upright 4 × 6 in pages");
+        assert_eq!(pages(Target::File), 2, "two landscape ones");
+        let _ = std::fs::remove_file(file);
+    }
 }

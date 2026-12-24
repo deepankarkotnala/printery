@@ -1,6 +1,7 @@
 'use strict';
 // Lustre UI. All layout and rendering happens in Rust (core/); this file only edits
 // the document, shows the preview Rust returns, and calls print commands.
+// free.js has everything specific to the free layout.
 
 const invoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
 const $ = (s, el = document) => el.querySelector(s);
@@ -40,13 +41,16 @@ const ICON = {
 
 // ------------------------------------------------------------------ state
 
+const noAdjust = () => ({ brightness: 0, contrast: 0, saturation: 0, grayscale: false, sepia: false, sharpness: 0, blur: 0, transparency: 0 });
+
 const newPhoto = path => ({
-  path, copies: 1, rotation: 0, fit: 'fill', zoom: 1, cx: 0.5, cy: 0.5,
-  adjust: { brightness: 0, contrast: 0, saturation: 0, grayscale: false },
+  path, copies: 1, rotation: 0, fit: 'fill', zoom: 1, cx: 0.5, cy: 0.5, adjust: noAdjust(),
 });
 
 const defaultDoc = () => ({
-  mode: 'photos', paper: '4x6', layout: 'borderless', auto_rotate: true, photos: [], margin_mm: 3, disc_page_mm: null,
+  mode: 'photos', paper: '4x6', landscape: false, layout: 'borderless', auto_rotate: true, photos: [],
+  placements: [],    // the free layout's prints: { photo, page, x, y, w, h, tilt, rotation, zoom, cx, cy }, in mm
+  margin_mm: 3, disc_page_mm: null,
   disc: {
     outer_mm: 116, inner_mm: 43, background: '#ffffff', photo: null,
     texts: [
@@ -60,9 +64,13 @@ const S = {
   doc: defaultDoc(),
   meta: {},          // path -> { name, width, height, thumb }
   sel: -1,           // selected index in doc.photos
+  item: -1,          // selected index in doc.placements (free layout)
+  unit: 'cm',        // of the free layout's panel and rulers
+  keep: true,        // resizing keeps proportions
   page: 0, pages: 1,
   pageMM: [101.6, 152.4],
   cells: [],
+  guides: [],        // snap lines to show: { axis, at }
   papers: [],
   printers: [], printer: null, details: null,
   userOpts: {},      // printer -> { optionKey: value, '@media:<paperId>': value }
@@ -75,14 +83,26 @@ const S = {
 
 function mergeDoc(saved) {
   const d = defaultDoc();
-  const photo = p => p && Object.assign(newPhoto(p.path), p, { adjust: Object.assign(newPhoto('').adjust, p.adjust) });
+  const photo = p => p && Object.assign(newPhoto(p.path), p, { adjust: Object.assign(noAdjust(), p.adjust) });
+  const photos = (saved.photos || []).map(photo);
   return Object.assign(d, saved, {
-    photos: (saved.photos || []).map(photo),
+    photos,
+    placements: (saved.placements || []).filter(p => photos[p.photo]),
     disc: Object.assign(d.disc, saved.disc || {}, { photo: photo(saved.disc?.photo) || null }),
   });
 }
 
+/** Drops all photos but those that pass, along with their prints on free sheets. */
+function keepPhotos(pass) {
+  let n = 0;
+  const now = S.doc.photos.map((p, i) => (pass(p, i) ? n++ : -1));
+  S.doc.photos = S.doc.photos.filter((_, i) => now[i] >= 0);
+  S.doc.placements = S.doc.placements.filter(p => now[p.photo] >= 0).map(p => ({ ...p, photo: now[p.photo] }));
+}
+
 const selPhoto = () => (S.doc.mode === 'disc' ? S.doc.disc.photo : S.doc.photos[S.sel]) || null;
+/** What zooming and cropping act on: one print in the free layout, otherwise the photo. */
+const selFrame = () => (isFree() ? selItem() : selPhoto());
 const targetPhoto = t => (t.kind === 'disc' ? S.doc.disc.photo : S.doc.photos[t.index]) || null;
 const currentPaper = () => S.papers.find(p => p.id === S.doc.paper);
 const opt = key => S.details?.options.find(o => o.key === key);
@@ -101,21 +121,25 @@ async function init() {
     S.copies = prefs.copies || 1;
     S.printer = prefs.printer || null;
     S.advOpen = !!prefs.advOpen;
+    S.unit = UNITS[prefs.unit] ? prefs.unit : 'cm';
+    S.keep = prefs.keep ?? true;
   }
   S.papers = await invoke('papers').catch(() => []);
+  syncPageSize();
 
   // Re-open last session's photos; drop any that moved or were deleted.
   const paths = [...new Set([...S.doc.photos.map(p => p.path), S.doc.disc.photo?.path].filter(Boolean))];
   if (paths.length) {
     const metas = await invoke('load_photos', { paths }).catch(() => []);
     metas.filter(m => !m.error).forEach(m => { S.meta[m.path] = m; });
-    S.doc.photos = S.doc.photos.filter(p => S.meta[p.path]);
+    keepPhotos(p => S.meta[p.path]);
     if (S.doc.disc.photo && !S.meta[S.doc.disc.photo.path]) S.doc.disc.photo = null;
   }
   S.sel = S.doc.photos.length ? 0 : -1;
   renderAll();
   refresh();
   await loadPrinters();
+  forget(); // undo starts here, not at the empty document
 }
 
 async function loadPrinters(refreshDriver = false) {
@@ -145,7 +169,10 @@ async function loadDetails(refreshDriver = false) {
       toast(`Couldn't read printer settings: ${e}`, 'error');
     }
   }
+  const paper = S.doc.paper;
   applyPrinterToDoc();
+  if (S.doc.paper !== paper) { await pageChanged(); return; } // this printer doesn't take that size
+  if (isFree()) await arrange();
   renderAll();
   refresh();
 }
@@ -216,14 +243,16 @@ async function pumpPreview() {
   pv.dirty = false;
   if (S.doc.mode === 'photos' && !S.doc.photos.length) { renderStage(); return; }
   pv.busy = true;
-  $('#page').classList.add('loading');
+  const slow = setTimeout(() => $('#page').classList.add('loading'), 150);
   const st = $('#stage').getBoundingClientRect();
-  const maxPx = Math.min(2400, Math.round(Math.max(st.width, st.height) * (window.devicePixelRatio || 1)));
+  const sharp = Math.min(2400, Math.round(Math.max(st.width, st.height) * (window.devicePixelRatio || 1)));
+  const maxPx = drag ? Math.min(sharp, PREVIEW_WHILE_DRAGGING) : sharp;
   try {
     applyPreview(await invoke('render_preview', { doc: S.doc, page: S.page, max_px: maxPx }));
   } catch (e) {
     toast(String(e), 'error');
   }
+  clearTimeout(slow);
   $('#page').classList.remove('loading');
   pv.busy = false;
   if (pv.dirty) pumpPreview();
@@ -235,6 +264,8 @@ function applyPreview(out) {
   S.pageMM = [out.w_mm, out.h_mm];
   S.cells = out.cells;
   $('#pageImg').src = out.image;
+  const size = $('#printedSize');
+  if (size) size.textContent = printedSize();
   sizePage();
   renderCells();
   renderStage();
@@ -252,23 +283,26 @@ function sizePage() {
 
 /** Reuses cell elements so an in-progress drag keeps its pointer capture. */
 function renderCells() {
-  const box = $('#cells');
-  while (box.children.length > S.cells.length) box.lastChild.remove();
-  while (box.children.length < S.cells.length) box.appendChild(document.createElement('div'));
-  S.cells.forEach((c, i) => {
+  const box = $('#cells'), free = isFree(), cells = free ? freeCells() : S.cells;
+  while (box.children.length > cells.length) box.lastChild.remove();
+  while (box.children.length < cells.length) box.appendChild(document.createElement('div'));
+  cells.forEach((c, i) => {
     const el = box.children[i];
-    const p = targetPhoto(c.target);
+    const selected = free && c.item === S.item;
     el.dataset.i = i;
-    el.style.cssText = `left:${c.x * 100}%;top:${c.y * 100}%;width:${c.w * 100}%;height:${c.h * 100}%`;
-    el.className = `cell${p?.fit === 'fill' ? ' fill' : ''}`;
+    el.dataset.item = c.item;
+    el.style.cssText = `left:${c.x * 100}%;top:${c.y * 100}%;width:${c.w * 100}%;height:${c.h * 100}%${c.tilt ? `;transform:rotate(${c.tilt}deg)` : ''}`;
+    el.className = `cell${free ? ' item' : targetPhoto(c.target)?.fit === 'fill' ? ' fill' : ''}`;
     const low = c.ppi > 0 && c.ppi < LOW_PPI;
-    el.title = low ? `Low resolution: about ${Math.round(c.ppi)} pixels per inch at this size` : 'Drag to reposition · scroll to zoom';
-    el.innerHTML = low ? `<span class="lowres">Low res · ${Math.round(c.ppi)} ppi</span>` : '';
+    el.title = low ? `Low resolution: about ${Math.round(c.ppi)} pixels per inch at this size` : free ? '' : 'Drag to reposition · scroll to zoom';
+    el.innerHTML = (low ? `<span class="lowres">Low res · ${Math.round(c.ppi)} ppi</span>` : '') + (selected ? itemHandles(S.doc.placements[c.item]) : '');
   });
   markCells();
+  renderAids();
 }
 
 function markCells() {
+  if (isFree()) { $$('#cells .cell').forEach(el => el.classList.toggle('sel', +el.dataset.item === S.item)); return; }
   $$('#cells .cell').forEach(el => {
     const t = S.cells[+el.dataset.i]?.target;
     el.classList.toggle('sel', !!t && (S.doc.mode === 'disc' ? t.kind === 'disc' : t.kind === 'photo' && t.index === S.sel));
@@ -308,6 +342,8 @@ function renderChrome() {
   printBtn.innerHTML = S.busy ? '<span class="spinner"></span>Preparing…' : S.copies > 1 ? `Print ${S.copies} copies` : 'Print';
   $('#dialogBtn').disabled = !canPrint();
   $('#pdfBtn').disabled = !canPrint();
+  $('#undoBtn').disabled = !past.length && !unsaved();
+  $('#redoBtn').disabled = !future.length;
 }
 
 function renderLibrary() {
@@ -338,11 +374,12 @@ function renderStage() {
   $('#emptyState').hidden = !empty;
   $('#page').hidden = empty;
   $('#page').classList.toggle('disc', S.doc.mode === 'disc');
+  $('#undo').hidden = empty && !past.length;
   const info = $('#stageInfo');
   info.hidden = empty;
   if (S.doc.mode === 'photos') {
-    const layout = LAYOUTS.find(l => l.id === S.doc.layout);
-    info.textContent = `${currentPaper()?.name ?? S.doc.paper} · ${layout?.name ?? ''}`;
+    const layout = isFree() ? 'Free layout' : LAYOUTS.find(l => l.id === S.doc.layout)?.name ?? '';
+    info.textContent = `${currentPaper()?.name ?? S.doc.paper} · ${layout}`;
   } else {
     info.textContent = 'CD/DVD · printable ring shown in colour';
   }
@@ -380,11 +417,16 @@ const rotateButtons = () =>
   + `<button type="button" class="icon-btn" data-action="rotate" data-delta="90" title="Rotate right">${ICON.rotr}</button></span>`;
 
 function adjustBlock(p) {
-  return `<h4>Adjust</h4>
-    ${slider('Brightness', 'sel.adjust.brightness', -100, 100, 1, p.adjust.brightness, 'signed', false, 0)}
-    ${slider('Contrast', 'sel.adjust.contrast', -100, 100, 1, p.adjust.contrast, 'signed', false, 0)}
-    ${slider('Saturation', 'sel.adjust.saturation', -100, 100, 1, p.adjust.saturation, 'signed', p.adjust.grayscale, 0)}
-    ${switchRow('Black &amp; white', 'sel.adjust.grayscale', p.adjust.grayscale)}`;
+  const a = p.adjust, tone = a.sepia ? 'sepia' : a.grayscale ? 'bw' : 'colour';
+  return `<h4>Colour</h4>
+    ${seg('ui.tone', [{ v: 'colour', l: 'Colour' }, { v: 'bw', l: 'B&amp;W' }, { v: 'sepia', l: 'Sepia' }], tone, 'full')}
+    ${slider('Brightness', 'sel.adjust.brightness', -100, 100, 1, a.brightness, 'signed', false, 0)}
+    ${slider('Contrast', 'sel.adjust.contrast', -100, 100, 1, a.contrast, 'signed', false, 0)}
+    ${slider('Saturation', 'sel.adjust.saturation', -100, 100, 1, a.saturation, 'signed', tone !== 'colour', 0)}
+    ${slider('Sharpness', 'sel.adjust.sharpness', 0, 100, 1, a.sharpness, 'plain', false, 0)}
+    <h4>Effects</h4>
+    ${slider('Blur', 'sel.adjust.blur', 0, 100, 1, a.blur, 'plain', false, 0)}
+    ${slider('Transparency', 'sel.adjust.transparency', 0, 100, 1, a.transparency, 'plain', false, 0)}`;
 }
 
 function layoutSection() {
@@ -396,30 +438,45 @@ function layoutSection() {
       + ` ${off ? 'disabled title="Not available borderless on this printer"' : ''}>`
       + `<span class="mini ${l.bleed ? 'bleed' : ''}" style="grid-template-columns:repeat(${c},1fr);grid-template-rows:repeat(${r},1fr)">${'<i></i>'.repeat(c * r)}</span>${l.name}</button>`;
   }).join('');
+  const free = `<button type="button" class="layout-tile wide ${S.doc.layout === 'free' ? 'on' : ''}" data-action="layout" data-value="free">`
+    + '<span class="mini scattered"><i></i><i></i><i></i></span><span><b>Free layout</b>Any size, anywhere on the paper</span></button>';
   const papers = S.papers.map(p => ({ value: p.id, label: p.supported ? p.name : `${p.name} — not supported`, disabled: !p.supported }));
   return `<section class="card"><header><h3>Layout</h3></header>
-    <div class="layouts">${tiles}</div>
+    <div class="layouts">${tiles}${free}</div>
     <div style="height:8px"></div>
     ${selectRow('Paper size', 'doc.paper', papers, S.doc.paper)}
-    ${switchRow('Rotate photos to fit', 'doc.auto_rotate', S.doc.auto_rotate)}
+    <div class="row"><span>Orientation</span>${seg('ui.landscape', [{ v: 'no', l: 'Portrait' }, { v: 'yes', l: 'Landscape' }], S.doc.landscape ? 'yes' : 'no')}</div>
+    ${isFree() ? '' : switchRow('Rotate photos to fit', 'doc.auto_rotate', S.doc.auto_rotate)}
   </section>`;
+}
+
+/** The size the selected photo has on paper in a grid layout. */
+function printedSize() {
+  const c = S.cells.find(c => c.target.kind === 'photo' && c.target.index === S.sel);
+  return c?.size_mm?.[0] ? sizeText(...c.size_mm) : '';
 }
 
 function photoSection() {
   const p = selPhoto();
   if (!p) return '<section class="card"><header><h3>Photo</h3></header><p class="hint">Select a photo to set copies, crop, rotate or adjust it.</p></section>';
   const m = S.meta[p.path] || {};
+  const frame = selFrame();
+  const placing = isFree()
+    ? (frame ? `${slider('Zoom', 'frame.zoom', 1, 5, 0.01, frame.zoom, 'pct', false, 1)}
+      <p class="hint">Hold ${KEY.alt} and drag the photo to move it inside its frame, or ${KEY.alt} and scroll to zoom.</p>` : '')
+    : `<div class="row"><span>Fit</span>${seg('sel.fit', [{ v: 'fill', l: 'Fill' }, { v: 'fit', l: 'Whole photo' }], p.fit)}</div>
+      <div class="row"><span>Rotate</span>${rotateButtons()}</div>
+      <div class="row"><span>Printed size</span><span class="value"><span id="printedSize">${printedSize()}</span><button type="button" class="link" data-action="layout" data-value="free" title="Switch to the free layout to set an exact size">Change…</button></span></div>
+      ${slider('Zoom', 'frame.zoom', 1, 5, 0.01, p.zoom, 'pct', p.fit !== 'fill', 1)}
+      ${p.fit === 'fill' ? '<p class="hint">Drag the photo on the page to reposition it; scroll to zoom.</p>' : ''}`;
   return `<section class="card"><header><h3>Photo</h3><span class="sub" title="${esc(m.name)}">${esc(m.name)}${m.width ? ` · ${m.width}×${m.height}` : ''}</span></header>
     <div class="row"><span>Copies</span>${stepper('photo-copies', p.copies)}</div>
-    <div class="row"><span>Fit</span>${seg('sel.fit', [{ v: 'fill', l: 'Fill' }, { v: 'fit', l: 'Whole photo' }], p.fit)}</div>
-    <div class="row"><span>Rotate</span>${rotateButtons()}</div>
-    ${slider('Zoom', 'sel.zoom', 1, 5, 0.01, p.zoom, 'pct', p.fit !== 'fill', 1)}
-    ${p.fit === 'fill' ? '<p class="hint">Drag the photo on the page to reposition it; scroll to zoom.</p>' : ''}
+    ${placing}
     ${adjustBlock(p)}
     <div class="btn-row">
       <button type="button" class="btn small" data-action="reset-photo">Reset</button>
-      <button type="button" class="btn small" data-action="adjust-all" title="Copy these adjustments to every photo">Apply to all</button>
-      <button type="button" class="btn small danger" data-action="remove-selected">Remove</button>
+      <button type="button" class="btn small" data-action="adjust-all" title="Copy the colour and effect settings to every photo">Apply to all</button>
+      <button type="button" class="btn small danger" data-action="remove-selected" title="${isFree() ? 'Take this print off the sheet' : 'Remove this photo'}">Remove</button>
     </div>
   </section>`;
 }
@@ -442,7 +499,7 @@ function discPhotoSection() {
   const m = S.meta[p.path] || {};
   return `<section class="card"><header><h3>Disc photo</h3><span class="sub">${esc(m.name)}</span></header>
     <div class="row"><span>Rotate</span>${rotateButtons()}</div>
-    ${slider('Zoom', 'sel.zoom', 1, 5, 0.01, p.zoom, 'pct', false, 1)}
+    ${slider('Zoom', 'frame.zoom', 1, 5, 0.01, p.zoom, 'pct', false, 1)}
     ${adjustBlock(p)}
     <div class="btn-row">
       <button type="button" class="btn small" data-action="reset-photo">Reset</button>
@@ -513,9 +570,10 @@ function renderInspector() {
   const body = $('#inspector');
   const top = body.scrollTop;
   body.innerHTML = (S.doc.mode === 'photos'
-    ? layoutSection() + photoSection()
+    ? layoutSection() + (isFree() ? sizeSection() : '') + photoSection()
     : discSection() + discPhotoSection() + textSection()) + printerSection();
   body.scrollTop = top;
+  syncItem();
   syncPrinterValues();
 }
 
@@ -547,7 +605,8 @@ function syncPrinterValues() {
 // ------------------------------------------------------------------ editing
 
 const savePrefs = debounce(() => {
-  invoke('save_prefs', { prefs: { v: 1, doc: S.doc, printer: S.printer, userOpts: S.userOpts, copies: S.copies, advOpen: S.advOpen } }).catch(() => {});
+  const { doc, printer, userOpts, copies, advOpen, unit, keep } = S;
+  invoke('save_prefs', { prefs: { v: 1, doc, printer, userOpts, copies, advOpen, unit, keep } }).catch(() => {});
 }, 600);
 
 /** Something in the document changed. */
@@ -555,14 +614,68 @@ function refresh() {
   schedulePreview();
   updatePlanSoon();
   savePrefs();
+  rememberSoon();
   renderChrome();
 }
 
+// Undo keeps whole documents as text. Changes in quick succession, like a moving slider, count
+// as one step; a click, a menu choice or a drag always starts a new one.
+let past = [], future = [], saved = null;
+const unsaved = () => saved !== null && JSON.stringify(S.doc) !== saved;
+
+function remember() {
+  if (drag || !unsaved()) return;
+  past = [...past.slice(-99), saved];
+  future = [];
+  saved = JSON.stringify(S.doc);
+  renderChrome();
+}
+const rememberSoon = debounce(remember, 400);
+
+/** Starts a new history from the document as it is. */
+function forget() {
+  [past, future, saved] = [[], [], JSON.stringify(S.doc)];
+  renderChrome();
+}
+
+function stepHistory(from, to) {
+  if (S.busy || drag) return;
+  remember();
+  if (!from.length) return;
+  to.push(saved);
+  S.doc = mergeDoc(JSON.parse(from.pop()));
+  saved = JSON.stringify(S.doc);
+  S.sel = Math.min(Math.max(S.sel, 0), S.doc.photos.length - 1);
+  if (!selItem()) S.item = -1;
+  syncPageSize();
+  renderAll();
+  refresh();
+}
+const undo = () => stepHistory(past, future);
+const redo = () => stepHistory(future, past);
+
 function resolve(path) {
   const [root, ...rest] = path.split('.');
-  let obj = root === 'doc' ? S.doc : root === 'sel' ? selPhoto() : root === 'text' ? S.doc.disc.texts : null;
+  let obj = { doc: S.doc, sel: selPhoto(), frame: selFrame(), text: S.doc.disc.texts }[root];
   for (let i = 0; i < rest.length - 1 && obj; i++) obj = obj[rest[i]];
   return [obj, rest[rest.length - 1]];
+}
+
+/** The paper or its orientation changed. */
+async function pageChanged() {
+  const full = isFree() ? fullPrints() : [];
+  applyPrinterToDoc();
+  syncPageSize();
+  await refitPage(full);
+  if (!isFree()) S.page = 0;
+  renderAll();
+  refresh();
+}
+
+/** Takes over the page size at once instead of waiting for the next preview. */
+function syncPageSize() {
+  const p = currentPaper();
+  if (p && S.doc.mode === 'photos') S.pageMM = S.doc.landscape ? [p.h_mm, p.w_mm] : [p.w_mm, p.h_mm];
 }
 
 function setBind(path, value) {
@@ -571,21 +684,40 @@ function setBind(path, value) {
     refresh();
     return;
   }
+  if (path === 'ui.unit' || path === 'ui.keep') {
+    S[path.slice(3)] = value;
+    if (path === 'ui.unit') renderInspector();
+    renderCells();
+    savePrefs();
+    return;
+  }
+  if (path === 'ui.landscape') {
+    S.doc.landscape = value === 'yes';
+    pageChanged();
+    return;
+  }
+  if (path === 'ui.tone') {
+    Object.assign(selPhoto().adjust, { grayscale: value === 'bw', sepia: value === 'sepia' });
+    renderInspector();
+    refresh();
+    return;
+  }
   const [obj, key] = resolve(path);
   if (!obj) return;
   obj[key] = value;
 
   if (path === 'doc.paper') {
-    applyPrinterToDoc();
-    S.page = 0;
-    renderInspector();
-    renderStage();
-  } else if (/^text\.\d+\.style$/.test(path)) {
+    pageChanged();
+    return;
+  }
+  if (/^text\.\d+\.style$/.test(path)) {
     obj.position = value === 'straight' ? -0.62 : 0.6;
     renderInspector();
-  } else if (path === 'sel.fit' || path === 'sel.adjust.grayscale') {
+  } else if (path === 'sel.fit') {
     renderInspector();
     renderCells();
+  } else if (path === 'frame.zoom') {
+    syncItem();
   }
   refresh();
 }
@@ -602,6 +734,14 @@ function addCopies(photo, delta) {
 
 function selectPhoto(i) {
   S.sel = i;
+  if (isFree()) {
+    const prints = S.doc.placements;
+    const here = prints.findIndex(p => p.photo === i && p.page === S.page);
+    const item = here >= 0 ? here : prints.findIndex(p => p.photo === i);
+    if (prints[item] && prints[item].page !== S.page) { S.page = prints[item].page; schedulePreview(); }
+    selectItem(item);
+    return;
+  }
   renderLibrary();
   renderInspector();
   markCells();
@@ -612,6 +752,13 @@ function selectPhoto(i) {
   if (page !== S.page) { S.page = page; schedulePreview(); }
 }
 
+function showPage(i) {
+  if (i < 0 || i >= S.pages || i === S.page) return;
+  S.page = i;
+  if (isFree()) selectItem(-1);
+  schedulePreview();
+}
+
 function setDiscPhoto(path) {
   if (S.doc.disc.photo?.path !== path) S.doc.disc.photo = newPhoto(path);
   renderLibrary();
@@ -619,11 +766,14 @@ function setDiscPhoto(path) {
   refresh();
 }
 
-function removePhoto(i) {
-  const [gone] = S.doc.photos.splice(i, 1);
+async function removePhoto(i) {
+  const gone = S.doc.photos[i];
+  keepPhotos((_, k) => k !== i);
   if (gone && S.doc.disc.photo?.path === gone.path) S.doc.disc.photo = null;
   if (S.sel >= S.doc.photos.length) S.sel = S.doc.photos.length - 1;
+  S.item = -1;
   S.page = Math.min(S.page, Math.max(0, S.pages - 1));
+  if (isFree()) await arrange();
   renderAll();
   refresh();
 }
@@ -655,6 +805,7 @@ async function addPaths(paths) {
   if (first >= 0) {
     if (S.doc.mode === 'disc' && !S.doc.disc.photo) S.doc.disc.photo = newPhoto(S.doc.photos[first].path);
     S.sel = S.sel < 0 ? first : S.sel;
+    if (isFree()) { await arrange(); selectLast(); }
   }
   renderAll();
   refresh();
@@ -760,8 +911,10 @@ function bindStatic() {
   $('#printBtn').addEventListener('click', doPrint);
   $('#dialogBtn').addEventListener('click', doDialog);
   $('#pdfBtn').addEventListener('click', doPdf);
-  $('#prevPage').addEventListener('click', () => { S.page = Math.max(0, S.page - 1); schedulePreview(); });
-  $('#nextPage').addEventListener('click', () => { S.page = Math.min(S.pages - 1, S.page + 1); schedulePreview(); });
+  $('#prevPage').addEventListener('click', () => showPage(S.page - 1));
+  $('#nextPage').addEventListener('click', () => showPage(S.page + 1));
+  $('#undoBtn').addEventListener('click', undo);
+  $('#redoBtn').addEventListener('click', redo);
   $('#printerPill').addEventListener('click', () => $('#inspector .card:last-child')?.scrollIntoView({ behavior: 'smooth' }));
 
   // Library
@@ -779,6 +932,7 @@ function bindStatic() {
   const inspector = $('#inspector');
   inspector.addEventListener('input', e => {
     const el = e.target;
+    if (el.dataset.measure) { setMeasure(el.dataset.measure, parseFloat(el.value)); return; }
     if (!el.dataset.bind || el.tagName === 'SELECT') return;
     if (el.type === 'range') el.nextElementSibling.textContent = FMT[el.dataset.fmt || 'plain'](parseFloat(el.value));
     if (el.type === 'checkbox') return; // handled on change
@@ -792,6 +946,10 @@ function bindStatic() {
       savePrefs();
       return;
     }
+    if (el.dataset.measure) { syncItem(true); return; }
+    remember();
+    if (el.dataset.actionChange === 'item-size') { setStandardSize(el.value); return; }
+    if (el.dataset.actionChange === 'item-sheet') { moveToSheet(el.value); return; }
     if (el.dataset.bind && (el.tagName === 'SELECT' || el.type === 'checkbox')) setBind(el.dataset.bind, readInput(el));
   });
   inspector.addEventListener('dblclick', e => {
@@ -806,8 +964,9 @@ function bindStatic() {
   }, true);
 
   // Inspector + print bar: buttons
-  const onClick = e => {
+  const onClick = async e => {
     const segBtn = e.target.closest('.seg button');
+    if (segBtn || e.target.closest('[data-action]')) remember();
     if (segBtn) {
       const segEl = segBtn.parentElement;
       $$('button', segEl).forEach(b => b.classList.toggle('on', b === segBtn));
@@ -818,32 +977,48 @@ function bindStatic() {
     if (!a) return;
     const delta = +a.dataset.delta || 0;
     const p = selPhoto();
+    if (a.dataset.action.startsWith('item-')) { await itemAction(a.dataset.action, { value: a.dataset.value, delta }); return; }
     switch (a.dataset.action) {
       case 'layout':
-        S.doc.layout = a.dataset.value;
-        S.page = 0;
-        renderInspector();
-        renderStage();
+        if (a.dataset.value === 'free') await enterFree();
+        else if (a.dataset.value !== S.doc.layout) { S.doc.layout = a.dataset.value; S.page = 0; }
+        renderAll();
+        renderCells();
         refresh();
         break;
       case 'photo-copies':
-        if (p) { addCopies(p, delta); renderLibrary(); renderInspector(); refresh(); }
+        if (!p) break;
+        addCopies(p, delta);
+        if (isFree()) {
+          const before = S.doc.placements.length;
+          await arrange();
+          if (S.doc.placements.length > before) selectLast();
+        }
+        renderAll();
+        refresh();
         break;
       case 'job-copies':
         S.copies = clamp(S.copies + delta, 1, 99);
         refresh();
         break;
       case 'rotate':
-        if (p) { p.rotation = (((p.rotation + delta) % 360) + 360) % 360; p.cx = p.cy = 0.5; refresh(); }
+        if (selItem()) { Object.assign(selItem(), turned(selItem(), angleOf(selItem()) + delta)); itemChanged(); }
+        else if (p) { p.rotation = (((p.rotation + delta) % 360) + 360) % 360; p.cx = p.cy = 0.5; refresh(); }
         break;
       case 'reset-photo':
-        if (p) { Object.assign(p, { rotation: 0, fit: 'fill', zoom: 1, cx: 0.5, cy: 0.5, adjust: newPhoto('').adjust }); renderInspector(); refresh(); }
+        if (!p) break;
+        if (isFree()) Object.assign(selItem() || {}, { zoom: 1, cx: 0.5, cy: 0.5 }); // size and place stay
+        else Object.assign(p, { rotation: 0, fit: 'fill', zoom: 1, cx: 0.5, cy: 0.5 });
+        p.adjust = noAdjust();
+        renderInspector();
+        refresh();
         break;
       case 'adjust-all':
-        if (p) { S.doc.photos.forEach(q => { q.adjust = { ...p.adjust }; }); toast('Adjustments applied to all photos', 'ok'); refresh(); }
+        if (p) { S.doc.photos.forEach(q => { q.adjust = { ...p.adjust }; }); toast('Applied to all photos', 'ok'); refresh(); }
         break;
       case 'remove-selected':
-        if (S.sel >= 0) removePhoto(S.sel);
+        if (isFree()) await removeItem();
+        else if (S.sel >= 0) await removePhoto(S.sel);
         break;
       case 'remove-disc-photo':
         S.doc.disc.photo = null;
@@ -880,10 +1055,12 @@ function bindStatic() {
   inspector.addEventListener('click', onClick);
   $('.print-bar').addEventListener('click', onClick);
 
-  // Page: select, drag to pan, scroll to zoom
+  // Page: select, drag to pan, scroll to zoom. In the free layout, drags move and resize: see free.js.
   const cells = $('#cells');
-  let drag = null;
   cells.addEventListener('pointerdown', e => {
+    if (e.button) return;
+    remember();
+    if (isFree()) { startItemDrag(e); return; }
     const el = e.target.closest('.cell');
     if (!el) return;
     const c = S.cells[+el.dataset.i];
@@ -900,22 +1077,29 @@ function bindStatic() {
   });
   cells.addEventListener('pointermove', e => {
     if (!drag) return;
+    if (drag.kind) { moveItemDrag(e); return; }
     const r = drag.el.getBoundingClientRect();
     drag.p.cx = clamp(drag.cx - ((e.clientX - drag.x) / r.width) * drag.cw, 0, 1);
     drag.p.cy = clamp(drag.cy - ((e.clientY - drag.y) / r.height) * drag.ch, 0, 1);
     schedulePreview();
   });
-  const endDrag = () => { if (drag) { drag = null; refresh(); } };
+  const endDrag = () => {
+    if (drag?.kind) endItemDrag();
+    else if (drag) { drag = null; refresh(); }
+  };
   cells.addEventListener('pointerup', endDrag);
   cells.addEventListener('pointercancel', endDrag);
+  // Clicking beside the prints or the page lets go of the selection.
+  $('#stage').addEventListener('pointerdown', e => { if (isFree() && S.item >= 0 && e.target.id === 'stage') selectItem(-1); });
   cells.addEventListener('wheel', e => {
+    if (isFree()) { zoomItem(e); return; }
     const el = e.target.closest('.cell');
     const c = el && S.cells[+el.dataset.i];
     const p = c && targetPhoto(c.target);
     if (!p || p.fit !== 'fill') return;
     e.preventDefault();
     p.zoom = clamp(p.zoom * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0025)), 1, 5);
-    const zs = $('input[data-bind="sel.zoom"]');
+    const zs = $('input[data-bind="frame.zoom"]');
     if (zs && p === selPhoto()) { zs.value = p.zoom; zs.nextElementSibling.textContent = FMT.pct(p.zoom); }
     refresh();
   }, { passive: false });
@@ -933,15 +1117,29 @@ function bindStatic() {
     const k = e.key.toLowerCase();
     if (mod && k === 'o') { e.preventDefault(); addViaDialog(); }
     else if (mod && k === 'p') { e.preventDefault(); e.shiftKey ? doDialog() : doPrint(); }
+    else if (e.target.type === 'text') return; // has its own undo
+    else if (mod && k === 'z') { e.preventDefault(); document.activeElement?.blur?.(); e.shiftKey ? redo() : undo(); }
     else if (typing) return;
-    else if ((e.key === 'Delete' || e.key === 'Backspace') && S.doc.mode === 'photos' && S.sel >= 0) { e.preventDefault(); removePhoto(S.sel); }
-    else if (e.key === 'ArrowRight' && S.page < S.pages - 1) { S.page++; schedulePreview(); }
-    else if (e.key === 'ArrowLeft' && S.page > 0) { S.page--; schedulePreview(); }
+    else if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (S.doc.mode !== 'photos') return;
+      e.preventDefault();
+      if (isFree()) removeItem();
+      else if (S.sel >= 0) removePhoto(S.sel);
+    } else if (selItem() && e.key.startsWith('Arrow')) {
+      e.preventDefault();
+      const mm = e.shiftKey ? 10 : 1;
+      nudge({ ArrowLeft: -mm, ArrowRight: mm }[e.key] || 0, { ArrowUp: -mm, ArrowDown: mm }[e.key] || 0);
+    } else if (selItem() && e.key === 'Escape') selectItem(-1);
+    else if (e.key === 'ArrowRight') showPage(S.page + 1);
+    else if (e.key === 'ArrowLeft') showPage(S.page - 1);
   });
 
   // Window resize: refit now, re-render sharper after.
   const sharpen = debounce(schedulePreview, 250);
-  window.addEventListener('resize', () => { sizePage(); sharpen(); });
+  window.addEventListener('resize', () => { sizePage(); renderAids(); sharpen(); });
+  // The rulers follow the page once it has settled at its new size, and the colour scheme.
+  $('#page').addEventListener('transitionend', renderAids);
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', renderAids);
 
   // Files dragged in from Finder.
   const webview = window.__TAURI__.webview?.getCurrentWebview?.();

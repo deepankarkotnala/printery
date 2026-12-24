@@ -3,7 +3,7 @@
 use crate::model::Adjust;
 use base64::Engine;
 use fast_image_resize as fr;
-use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
+use image::{imageops, DynamicImage, ImageDecoder, ImageReader, RgbImage};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -143,9 +143,45 @@ pub fn resize_region(src: &RgbImage, crop: (f64, f64, f64, f64), dw: u32, dh: u3
     RgbImage::from_raw(dw, dh, dst.into_vec()).expect("buffer sized for dw × dh")
 }
 
-/// Brightness / contrast / saturation / black & white, in place.
+/// Sharpness and blur, in place. They're defined on paper (as millimetres), so the preview
+/// and the print look alike whatever their resolution.
+pub fn apply_detail(img: &mut RgbImage, a: &Adjust, px_per_mm: f32) {
+    if a.sharpness > 0.0 {
+        // Unsharp mask: push every pixel away from its slightly blurred surroundings.
+        let soft = soften(img, (SHARPEN_MM * px_per_mm).max(0.6));
+        let amount = a.sharpness.min(100.0) / 100.0 * 1.5;
+        for (p, s) in img.pixels_mut().zip(soft.pixels()) {
+            for k in 0..3 {
+                let v = p[k] as f32;
+                p[k] = (v + (v - s[k] as f32) * amount).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    let sigma = blur_mm(a) * px_per_mm;
+    if sigma > 0.1 {
+        *img = soften(img, sigma);
+    }
+}
+
+/// Gaussian blur; the fast approximation works in whole pixels, so it's too coarse for small radii.
+fn soften(img: &RgbImage, sigma: f32) -> RgbImage {
+    if sigma < 2.0 {
+        imageops::blur(img, sigma)
+    } else {
+        imageops::fast_blur(img, sigma)
+    }
+}
+
+/// Radius of the sharpening halo: about what the eye resolves on a print.
+const SHARPEN_MM: f32 = 0.12;
+
+pub fn blur_mm(a: &Adjust) -> f32 {
+    a.blur.clamp(0.0, 100.0) / 100.0 * 2.0
+}
+
+/// Brightness, contrast, saturation, black & white and sepia, in place.
 pub fn apply_adjust(img: &mut RgbImage, a: &Adjust) {
-    if a.is_identity() {
+    if a.keeps_colors() {
         return;
     }
     let contrast = ((100.0 + a.contrast.clamp(-100.0, 100.0)) / 100.0).powi(2);
@@ -156,6 +192,11 @@ pub fn apply_adjust(img: &mut RgbImage, a: &Adjust) {
     let sat = if a.grayscale { 0.0 } else { 1.0 + a.saturation.clamp(-100.0, 100.0) / 100.0 };
     for p in img.pixels_mut() {
         let (r, g, b) = (lut[p[0] as usize] as f32, lut[p[1] as usize] as f32, lut[p[2] as usize] as f32);
+        if a.sepia {
+            let tone = |m: [f32; 3]| (r * m[0] + g * m[1] + b * m[2]).round().min(255.0) as u8;
+            *p = image::Rgb([tone([0.393, 0.769, 0.189]), tone([0.349, 0.686, 0.168]), tone([0.272, 0.534, 0.131])]);
+            continue;
+        }
         if sat == 1.0 {
             *p = image::Rgb([r as u8, g as u8, b as u8]);
             continue;
@@ -259,6 +300,27 @@ mod tests {
         apply_adjust(&mut img, &Adjust { grayscale: true, ..Default::default() });
         let p = img.get_pixel(0, 0).0;
         assert!(p[0] == p[1] && p[1] == p[2]);
+        apply_adjust(&mut img, &Adjust { sepia: true, ..Default::default() });
+        let p = img.get_pixel(0, 0).0;
+        assert!(p[0] > p[1] && p[1] > p[2], "brown: {p:?}");
+    }
+
+    #[test]
+    fn detail_changes_edges_and_leaves_flat_areas_alone() {
+        let edge = RgbImage::from_fn(80, 20, |x, _| image::Rgb(if x < 40 { [80; 3] } else { [180; 3] }));
+        let run = |a: Adjust, px_per_mm: f32| {
+            let mut img = edge.clone();
+            apply_detail(&mut img, &a, px_per_mm);
+            move |x: u32| img.get_pixel(x, 10)[0]
+        };
+        let sharp = run(Adjust { sharpness: 80.0, ..Default::default() }, 28.0);
+        assert!(sharp(39) < 70 && sharp(40) > 190, "steeper edge: {} {}", sharp(39), sharp(40));
+        assert_eq!((sharp(5), sharp(75)), (80, 180));
+        // 100 % is a 2 mm radius on paper: at 3 px/mm that reaches about 6 px to each side.
+        let soft = run(Adjust { blur: 100.0, ..Default::default() }, 3.0);
+        assert!((85..125).contains(&soft(35)) && (135..175).contains(&soft(44)), "{} {}", soft(35), soft(44));
+        assert_eq!((soft(5), soft(75)), (80, 180));
+        assert_eq!(run(Adjust::default(), 28.0)(39), 80);
     }
 
     #[test]

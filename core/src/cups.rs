@@ -3,14 +3,18 @@
 //! APIs, no Epson code: the installed Epson driver (or AirPrint) does the rest.
 
 use crate::epson;
-use crate::job::PRINT_DPI;
-use crate::model::{Doc, Mode};
+use crate::job::{Mount, PRINT_DPI};
+use crate::layout;
+use crate::model::{Doc, Layout, Mode};
 use crate::paper::{self, Paper};
 use crate::ppd::{self, PageSize, Ppd, PpdOption};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+
+/// Rendering finer than this only takes longer.
+const MAX_DPI: f32 = 720.0;
 
 fn tool(name: &str) -> String {
     // GUI apps get a minimal PATH; the CUPS tools live in /usr/bin on macOS.
@@ -179,6 +183,9 @@ pub fn roles(ppd: &Ppd) -> Roles {
 pub struct PaperSupport {
     pub id: &'static str,
     pub name: &'static str,
+    /// Upright.
+    pub w_mm: f32,
+    pub h_mm: f32,
     pub photo: bool,
     pub supported: bool,
     pub borderless: bool,
@@ -216,13 +223,14 @@ pub fn details(name: &str, ppd: &Ppd, source: OptionSource) -> PrinterDetails {
         .iter()
         .map(|p| {
             let std_size = pick_size(ppd, p, false);
-            let bl = pick_size(ppd, p, true).filter(|s| s.is_borderless());
             PaperSupport {
                 id: p.id,
                 name: p.name,
+                w_mm: p.w_mm,
+                h_mm: p.h_mm,
                 photo: p.photo,
                 supported: no_sizes || std_size.is_some(),
-                borderless: no_sizes || bl.is_some() || (std_size.is_some() && has_setup(paper::is_borderless_label)),
+                borderless: can_be_borderless(ppd, p),
                 margin_mm: std_size.filter(|s| !s.is_borderless()).map_or(3.0, |s| s.max_margin_mm()),
             }
         })
@@ -269,6 +277,16 @@ fn pick_size<'a>(ppd: &'a Ppd, p: &Paper, borderless: bool) -> Option<&'a PageSi
         .copied()
 }
 
+/// Whether this paper can be printed to its edges. A driver that lists borderless sizes
+/// means exactly those: asked for another one, Epson's silently prints at a lower quality.
+fn can_be_borderless(ppd: &Ppd, p: &Paper) -> bool {
+    if ppd.sizes.iter().any(PageSize::is_borderless) {
+        return pick_size(ppd, p, true).is_some_and(PageSize::is_borderless);
+    }
+    let setup = roles(ppd).page_setup.and_then(|k| ppd.option(&k).map(|o| choose(o, paper::is_borderless_label).is_some()));
+    ppd.sizes.is_empty() || (pick_size(ppd, p, false).is_some() && setup == Some(true))
+}
+
 fn disc_size(ppd: &Ppd) -> Option<&PageSize> {
     ppd.sizes
         .iter()
@@ -288,8 +306,12 @@ pub struct Plan {
     pub options: BTreeMap<String, String>,
     /// Driver page size used (also preselected in the macOS print dialog).
     pub page_size: Option<String>,
+    /// Whether the sheet is printed to its edges.
+    pub borderless: bool,
     /// Density to render the page at, so one pixel here is one pixel in the driver.
     pub dpi: f32,
+    /// Corrects for the driver enlarging the page, where prints must have an exact size.
+    pub mount: Option<Mount>,
     pub warnings: Vec<String>,
 }
 
@@ -297,7 +319,7 @@ pub struct Plan {
 /// (paper size, borderless, CD/DVD tray) so the two can't disagree, then the
 /// resolution and colour settings the driver needs for that paper.
 pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>) -> Plan {
-    let mut plan = Plan { options: BTreeMap::new(), page_size: None, dpi: PRINT_DPI, warnings: Vec::new() };
+    let mut plan = Plan { options: BTreeMap::new(), page_size: None, borderless: false, dpi: PRINT_DPI, mount: None, warnings: Vec::new() };
     let opts = &mut plan.options;
     for (k, v) in user {
         if ppd.option(k).is_some_and(|o| o.choice(v).is_some()) {
@@ -307,8 +329,14 @@ pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>) -> Plan {
     let roles = roles(ppd);
     let opt = |k: &Option<String>| k.as_ref().and_then(|k| ppd.option(k));
     let disc = doc.mode == Mode::Disc;
-    let borderless = !disc && doc.layout.is_borderless();
     let paper = paper::find(&doc.paper);
+    let to_edge = layout::reaches_edge(doc);
+    let borderless = to_edge && paper.is_none_or(|p| can_be_borderless(ppd, p));
+    if to_edge && !borderless {
+        let name = paper.map_or(doc.paper.as_str(), |p| p.name);
+        plan.warnings.push(format!("This printer can't print {name} to the edge: the outer {:.0} mm will stay white.", doc.margin_mm));
+    }
+    plan.borderless = borderless;
 
     // Page size.
     let size = if disc {
@@ -326,7 +354,7 @@ pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>) -> Plan {
         }
         None if ppd.sizes.is_empty() => {
             // No size list (AirPrint via lpoptions, or no driver): let CUPS map a custom size.
-            let (w, h) = crate::layout::page_size(doc).unwrap_or((101.6, 152.4));
+            let (w, h) = layout::paper_size(doc).unwrap_or((101.6, 152.4));
             opts.insert("media".into(), format!("Custom.{:.1}x{:.1}mm", w, h));
         }
         None => plan.warnings.push(if disc {
@@ -393,8 +421,31 @@ pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>) -> Plan {
     epson::complete(ppd, user, borderless, opts);
     if epson::is_epson(ppd) {
         let resolution = opts.get("Resolution").and_then(|r| epson::dpi(r)).unwrap_or(PRINT_DPI);
-        // The driver enlarges borderless pages; rendering for that avoids a second resampling.
-        plan.dpi = resolution * size.map_or(1.0, |s| s.borderless_scale);
+        // The driver enlarges borderless pages. Rendering them that much finer avoids a second
+        // resampling; in the free layout the page is made larger instead, to keep sizes exact.
+        let scale = size.map_or(1.0, |s| s.borderless_scale);
+        match paper.filter(|_| borderless && doc.layout == Layout::Free) {
+            Some(p) => {
+                plan.dpi = resolution;
+                plan.mount = Some(epson::borderless_mount(p.w_mm, p.h_mm, resolution, scale));
+            }
+            None => plan.dpi = resolution * scale,
+        }
+    } else if let Some(quality) = opt(&roles.quality) {
+        // AirPrint and other drivers. A paper gets the quality its macOS preset has ("Photo on
+        // Glossy Paper"), unless the user picked one.
+        if let Some(media) = opt(&roles.media_type).filter(|_| !user.contains_key(&quality.key)) {
+            let paper = opts.get(&media.key).unwrap_or(&media.default);
+            let preset = ppd.presets.iter().filter(|p| p.get(&media.key) == Some(paper)).find_map(|p| p.get(&quality.key));
+            if let Some(q) = preset.filter(|q| quality.choice(q).is_some()) {
+                opts.insert(quality.key.clone(), q.clone());
+            }
+        }
+        let mut dpi = quality.choice(opts.get(&quality.key).unwrap_or(&quality.default)).and_then(|c| c.dpi).unwrap_or(PRINT_DPI);
+        while dpi > MAX_DPI {
+            dpi /= 2.0;
+        }
+        plan.dpi = dpi;
     }
     plan
 }
@@ -455,7 +506,6 @@ pub fn diagnostics(printer: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Layout;
     use crate::ppd::SAMPLE_EPSON;
 
     fn epson() -> Ppd {
@@ -517,6 +567,31 @@ mod tests {
     }
 
     #[test]
+    fn free_layout_keeps_margins_unless_a_print_reaches_the_edge() {
+        let glossy = BTreeMap::from([("EPIJ_Medi".to_string(), "92".to_string())]);
+        let doc = |paper: &str, x: f32| Doc {
+            paper: paper.into(),
+            layout: Layout::Free,
+            photos: vec![Default::default()],
+            placements: vec![crate::model::Placement { x, y: 20.0, w: 50.0, h: 50.0, ..Default::default() }],
+            ..Default::default()
+        };
+        let inside = plan(&epson(), &doc("4x6", 10.0), &glossy);
+        assert_eq!((inside.page_size.as_deref(), inside.options["EPIJ_PSrc"].as_str()), (Some("EPKG"), "2"));
+        assert_eq!((inside.borderless, inside.dpi, inside.mount), (false, 720.0, None), "printed as it is");
+
+        let edge = plan(&epson(), &doc("4x6", 0.0), &glossy);
+        assert_eq!((edge.page_size.as_deref(), edge.options["EPIJ_PSrc"].as_str()), (Some("EPKG.NMgn"), "3"));
+        let mount = edge.mount.expect("makes up for the driver's enlargement");
+        assert!(edge.borderless && edge.dpi == 720.0 && mount.w == 3053 && edge.warnings.is_empty());
+
+        // The driver has no borderless A5, and would quietly lower the quality.
+        let a5 = plan(&epson(), &doc("a5", 0.0), &glossy);
+        assert_eq!((a5.page_size.as_deref(), a5.options["EPIJ_PSrc"].as_str(), a5.mount), (Some("A5"), "2", None));
+        assert_eq!(a5.warnings.len(), 1);
+    }
+
+    #[test]
     fn disc_plan_switches_tray_and_back() {
         let doc = Doc { mode: Mode::Disc, ..Default::default() };
         let p = plan(&epson(), &doc, &BTreeMap::new());
@@ -546,7 +621,65 @@ mod tests {
         assert!(!letter.supported);
         let d5x7 = d.papers.iter().find(|p| p.id == "5x7").unwrap();
         assert!(!d5x7.supported, "only sizes with a PageSize entry count");
+        let a5 = d.papers.iter().find(|p| p.id == "a5").unwrap();
+        assert!(a5.supported && !a5.borderless, "the driver lists borderless sizes, and A5 isn't one");
         assert!(d.managed.iter().any(|k| k == "Resolution"));
+    }
+
+    /// Shortened from what macOS writes for an AirPrint photo printer.
+    const SAMPLE_AIRPRINT: &str = r#"*PPD-Adobe: "4.3"
+*APAirPrint: True
+*NickName: "EPSON L8050 Series-AirPrint"
+*OpenUI *cupsPrintQuality/Quality: PickOne
+*DefaultcupsPrintQuality: Normal
+*cupsPrintQuality Normal: "<</cupsInteger1 4 /HWResolution[360 360]>>setpagedevice"
+*cupsPrintQuality High: "<</cupsInteger1 5 /HWResolution[720 720]>>setpagedevice"
+*CloseUI: *cupsPrintQuality
+*OpenUI *PageSize/Media Size: PickOne
+*DefaultPageSize: A4
+*PageSize 4x6: "<</PageSize[288.0000 432.0000]/ImagingBBox null/Orientation 0>>setpagedevice"
+*PageSize 4x6.Fullbleed: "<</PageSize[288.0000 432.0000]/ImagingBBox null/Orientation 0>>setpagedevice"
+*PageSize A5: "<</PageSize[419.5276 595.2756]/ImagingBBox null/Orientation 0>>setpagedevice"
+*CloseUI: *PageSize
+*PaperDimension 4x6: "288.0000 432.0000"
+*ImageableArea 4x6: "8.5039 8.5039 279.4961 423.4961"
+*PaperDimension 4x6.Fullbleed: "288.0000 432.0000"
+*ImageableArea 4x6.Fullbleed: "0.0000 0.0000 288.0000 432.0000"
+*PaperDimension A5: "419.5276 595.2756"
+*ImageableArea A5: "8.5039 8.5039 411.0236 586.7717"
+*OpenUI *MediaType/MediaType: PickOne
+*MediaType stationery: ""
+*MediaType photographic-high-gloss: ""
+*MediaType any/Any: ""
+*DefaultMediaType: any
+*CloseUI: *MediaType
+*APPrinterPreset Photo_on_High_Gloss_Paper/Photo on High Gloss Paper: "
+	*cupsPrintQuality High
+	*Duplex None
+	*MediaType photographic-high-gloss
+	com.apple.print.preset.quality high
+	"
+*End
+"#;
+
+    #[test]
+    fn airprint_photos_get_the_best_quality_and_its_resolution() {
+        let ppd = ppd::parse(SAMPLE_AIRPRINT);
+        let user = |list: &[(&str, &str)]| list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        let doc = Doc { paper: "4x6".into(), layout: Layout::Borderless, ..Default::default() };
+        let glossy = ("MediaType", "photographic-high-gloss");
+        let p = plan(&ppd, &doc, &user(&[glossy]));
+        assert_eq!(p.options, user(&[("PageSize", "4x6.Fullbleed"), glossy, ("cupsPrintQuality", "High")]));
+        assert_eq!((p.dpi, p.mount.is_none(), p.warnings.len()), (720.0, true, 0));
+        let p = plan(&ppd, &doc, &user(&[glossy, ("cupsPrintQuality", "Normal")]));
+        assert_eq!((p.dpi, p.options["cupsPrintQuality"].as_str()), (360.0, "Normal"), "the user's choice counts");
+        assert_eq!(plan(&ppd, &doc, &BTreeMap::new()).dpi, 360.0);
+
+        let d = details("Epson", &ppd, OptionSource::Ppd);
+        let label = d.options.iter().find(|o| o.key == "MediaType").unwrap().choice(glossy.1).unwrap().label.as_str();
+        assert_eq!((label, d.roles.quality.as_deref()), ("Photographic high gloss", Some("cupsPrintQuality")));
+        let paper = |id| d.papers.iter().find(|p| p.id == id).map(|p| (p.supported, p.borderless)).unwrap();
+        assert_eq!((paper("4x6"), paper("a5"), paper("letter")), ((true, true), (true, false), (false, false)));
     }
 
     #[test]

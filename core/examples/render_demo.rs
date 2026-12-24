@@ -67,7 +67,7 @@ fn main() {
         println!("{name}: {:?} in {:?}, cells: {}", r.image.dimensions(), t.elapsed(), r.cells.len());
     }
     let t = std::time::Instant::now();
-    let pdf = lustre_core::job::build_pdf(&cases[2].1, &mut fonts, lustre_core::job::PRINT_DPI).unwrap();
+    let pdf = lustre_core::job::build_pdf(&cases[2].1, &mut fonts, lustre_core::job::PRINT_DPI, lustre_core::job::Target::File).unwrap();
     std::fs::write(out.join("fourup_a4.pdf"), &pdf).unwrap();
     println!("print PDF (A4 @ 360 dpi): {} KB in {:?}", pdf.len() / 1024, t.elapsed());
 }

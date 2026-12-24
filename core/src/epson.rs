@@ -10,6 +10,7 @@
 //! These rules were worked out by comparing the jobs Epson Photo+ sends with what
 //! the driver then tells the printer.
 
+use crate::job::Mount;
 use crate::ppd::{Ppd, PrintMode};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -164,6 +165,25 @@ pub fn complete(ppd: &Ppd, user: &Options, borderless: bool, opts: &mut Options)
     }
 }
 
+/// The page on which paper of this size, rendered at `resolution`, comes out exact when
+/// printed borderless. The driver enlarges such a page by `scale` around its centre and
+/// prints it slightly low, so a design drawn over the whole page gets 3 to 7 % too big.
+/// (Pages with margins are printed as they are.)
+///
+/// The offset was measured on the L8050 for every borderless size: 18 pixels at 720 dpi on
+/// 9 × 13 and 10 × 15 cm paper, 24 on all others.
+pub fn borderless_mount(w_mm: f32, h_mm: f32, resolution: f32, scale: f32) -> Mount {
+    let low_by = if h_mm < 160.0 { 18.0 } else { 24.0 } / 720.0 * resolution;
+    let paper = |mm: f32| mm / 25.4 * resolution;
+    let overhang = |mm: f32| paper(mm) * (scale - 1.0) / 2.0;
+    Mount {
+        x: overhang(w_mm).round() as u32,
+        y: (overhang(h_mm) - low_by).round() as u32,
+        w: (paper(w_mm) * scale).round() as u32,
+        h: (paper(h_mm) * scale).round() as u32,
+    }
+}
+
 /// `720x720dpi` → 720
 pub fn dpi(resolution: &str) -> Option<f32> {
     let digits = resolution.split(|c: char| !c.is_ascii_digit()).next()?;
@@ -266,6 +286,27 @@ mod tests {
     #[test]
     fn other_drivers_are_left_alone() {
         assert!(run(&Ppd::default(), &[]).is_empty());
+    }
+
+    /// Size of the driver's raster and the paper's place on it, measured by feeding the L8050
+    /// driver pages with a single black box and seeing where it came out.
+    #[test]
+    fn borderless_pages_line_up_with_the_measured_driver() {
+        for (id, scale, [x, y, w, h]) in [
+            ("a4", 1.03, [90, 103, 6131, 8671]),
+            ("4x6", 1.06, [87, 112, 3053, 4579]),
+            ("5x7", 1.05, [90, 102, 3780, 5296]),
+            ("3.5x5", 1.07, [89, 108, 2699, 3852]),
+            ("8x10", 1.03, [87, 84, 5933, 7416]),
+            ("16x9", 1.06, [87, 130, 3053, 5427]),
+            ("letter", 1.03, [92, 95, 6304, 8158]),
+        ] {
+            let p = crate::paper::find(id).unwrap();
+            let m = borderless_mount(p.w_mm, p.h_mm, 720.0, scale);
+            // 4 pixels are 0.14 mm.
+            let near = |a: u32, b: u32| a.abs_diff(b) <= 4;
+            assert!(near(m.x, x) && near(m.y, y) && near(m.w, w) && near(m.h, h), "{id}: {m:?}");
+        }
     }
 
     #[test]

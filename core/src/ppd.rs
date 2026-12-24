@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 pub struct Choice {
     pub key: String,
     pub label: String,
+    /// The resolution that comes with this choice, as with AirPrint's qualities.
+    #[serde(skip)]
+    pub dpi: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -214,10 +217,10 @@ pub fn parse(text: &str) -> Ppd {
             }
             kw if !s.option.is_empty() && !kw.contains('.') => {
                 if let Some(&i) = index.get(kw) {
-                    let label = if s.translation.is_empty() { s.option.to_string() } else { translate(s.translation) };
+                    let label = if s.translation.is_empty() { readable(s.option) } else { translate(s.translation) };
                     let opt = &mut ppd.options[i];
                     if opt.choice(s.option).is_none() {
-                        opt.choices.push(Choice { key: s.option.to_string(), label: label.clone() });
+                        opt.choices.push(Choice { key: s.option.to_string(), label: label.clone(), dpi: hw_resolution(&s.value) });
                     }
                     if kw == "PageSize" && !size_labels.contains_key(s.option) {
                         size_labels.insert(s.option, label);
@@ -275,6 +278,21 @@ fn borderless_scale(code: &str) -> Option<f32> {
     rest[..end].parse().ok().filter(|s| (1.0..1.2).contains(s))
 }
 
+/// `<</cupsInteger1 5 /HWResolution[720 720]>>setpagedevice` → 720
+fn hw_resolution(code: &str) -> Option<f32> {
+    code.split_once("HWResolution[").and_then(|(_, numbers)| crate::epson::dpi(numbers))
+}
+
+/// AirPrint names choices the printer has no label for by keyword: `photographic-high-gloss`.
+fn readable(key: &str) -> String {
+    let mut label = key.to_string();
+    if key.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+        label = label.replace('-', " ");
+        label[..1].make_ascii_uppercase();
+    }
+    label
+}
+
 /// Fallback when the PPD file can't be read: `lpoptions -l` lists options and
 /// choice keywords (no choice labels, no sizes).
 pub fn parse_lpoptions(text: &str) -> Ppd {
@@ -294,7 +312,7 @@ pub fn parse_lpoptions(text: &str) -> Ppd {
             if c.starts_with('*') {
                 opt.default = k.to_string();
             }
-            opt.choices.push(Choice { key: k.to_string(), label: k.to_string() });
+            opt.choices.push(Choice { key: k.to_string(), label: readable(k), dpi: None });
         }
         if opt.default.is_empty() {
             opt.default = opt.choices.first().map(|c| c.key.clone()).unwrap_or_default();
@@ -346,6 +364,7 @@ com.apple.print.preset.quality mid"
 *PageSize EPKG.NMgn/10 x 15 cm (4 x 6 in) (Borderless): "<</PageSize[288 432]/cupsBorderlessScalingFactor 1.06>>
 setpagedevice"
 *End
+*PageSize A5/A5: "<</PageSize[420 595]>>setpagedevice"
 *PageSize EPCD/12 x 12 cm (CD/DVD): "<</PageSize[340.16 340.16]>>setpagedevice"
 *CloseUI: *PageSize
 *OpenUI *PageRegion: PickOne
@@ -358,11 +377,13 @@ setpagedevice"
 *ImageableArea A4.NMgn/A4 (Borderless): "0 0 595 842"
 *ImageableArea EPKG/10 x 15 cm (4 x 6 in): "8.5 8.5 279.5 423.5"
 *ImageableArea EPKG.NMgn: "0 0 288 432"
+*ImageableArea A5: "8.5 8.5 411.5 586.5"
 *ImageableArea EPCD: "0 0 340.16 340.16"
 *PaperDimension A4/A4: "595 842"
 *PaperDimension A4.NMgn: "595 842"
 *PaperDimension EPKG: "288 432"
 *PaperDimension EPKG.NMgn: "288 432"
+*PaperDimension A5: "420 595"
 *PaperDimension EPCD: "340.16 340.16"
 *CloseGroup: General
 *OpenGroup: EPIJ/Epson Settings
@@ -377,6 +398,7 @@ setpagedevice"
 *EPIJ_Size 1/A4: ""
 *EPIJ_Size 74/10 x 15 cm (4 x 6 in): ""
 *EPIJ_Size 76/13 x 18 cm (5 x 7 in): ""
+*EPIJ_Size 23/A5: ""
 *EPIJ_Size 43/12 x 12 cm: ""
 *CloseUI: *EPIJ_Size
 *OpenUI *EPIJ_Medi/Media Type: PickOne
@@ -483,7 +505,7 @@ mod tests {
         assert_eq!(medi.choice("92").unwrap().label, "Epson Ultra Glossy");
         let hori = ppd.option("EPIJ_Hori").unwrap();
         assert_eq!(hori.choices.len(), 2, "localized lines are ignored");
-        assert_eq!(ppd.option("PageSize").unwrap().choices.len(), 5, "multi-line value consumed");
+        assert_eq!(ppd.option("PageSize").unwrap().choices.len(), 6, "multi-line value consumed");
 
         let kg = ppd.sizes.iter().find(|s| s.key == "EPKG").unwrap();
         assert!((kg.w_mm - 101.6).abs() < 0.1 && (kg.h_mm - 152.4).abs() < 0.1);

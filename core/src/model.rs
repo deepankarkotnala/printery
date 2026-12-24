@@ -25,13 +25,16 @@ pub enum Layout {
     Eight,
     #[serde(rename = "index")]
     Index,
+    /// Every print has its own size and position: see [`Doc::placements`].
+    #[serde(rename = "free")]
+    Free,
 }
 
 impl Layout {
     /// Grid as (columns across the short side, rows along the long side).
     pub fn grid(self) -> (u32, u32) {
         match self {
-            Layout::Borderless | Layout::Bordered => (1, 1),
+            Layout::Borderless | Layout::Bordered | Layout::Free => (1, 1),
             Layout::Two => (1, 2),
             Layout::Four => (2, 2),
             Layout::Eight => (2, 4),
@@ -69,11 +72,20 @@ pub struct Adjust {
     /// -100..=100
     pub saturation: f32,
     pub grayscale: bool,
+    /// Brown tint; wins over `grayscale`.
+    pub sepia: bool,
+    /// 0..=100
+    pub sharpness: f32,
+    /// 0..=100
+    pub blur: f32,
+    /// 0..=100: how much of the paper, or of a print underneath, shows through.
+    pub transparency: f32,
 }
 
 impl Adjust {
-    pub fn is_identity(&self) -> bool {
-        self.brightness == 0.0 && self.contrast == 0.0 && self.saturation == 0.0 && !self.grayscale
+    /// Whether every pixel keeps its colour (sharpness, blur and transparency aside).
+    pub fn keeps_colors(&self) -> bool {
+        self.brightness == 0.0 && self.contrast == 0.0 && self.saturation == 0.0 && !self.grayscale && !self.sepia
     }
 }
 
@@ -106,6 +118,34 @@ impl Default for Photo {
             cy: 0.5,
             adjust: Adjust::default(),
         }
+    }
+}
+
+/// One print of the free layout. Position and size are in millimetres from the page's top
+/// left corner, before tilting; the photo fills the frame, cropped if the shapes differ.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Placement {
+    /// Index into [`Doc::photos`].
+    pub photo: usize,
+    pub page: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Degrees the whole frame is turned clockwise around its centre, -45..=45. Quarter
+    /// turns are `rotation` instead, so that `w` stays the side that runs across the page.
+    pub tilt: f32,
+    /// This print's own turn and crop, with the same meaning as in [`Photo`].
+    pub rotation: i32,
+    pub zoom: f32,
+    pub cx: f32,
+    pub cy: f32,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Placement { photo: 0, page: 0, x: 0.0, y: 0.0, w: 100.0, h: 150.0, tilt: 0.0, rotation: 0, zoom: 1.0, cx: 0.5, cy: 0.5 }
     }
 }
 
@@ -191,10 +231,14 @@ pub struct Doc {
     pub mode: Mode,
     /// Paper id from [`crate::paper::PAPERS`].
     pub paper: String,
+    /// Photo pages lie on their side. The paper is still fed upright.
+    pub landscape: bool,
     pub layout: Layout,
     /// Turn photos 90° when that matches the cell better.
     pub auto_rotate: bool,
     pub photos: Vec<Photo>,
+    /// The prints of the free layout, bottom one first; kept when another layout is chosen.
+    pub placements: Vec<Placement>,
     /// Smallest margin the printer can do on this paper (bordered layouts).
     pub margin_mm: f32,
     pub disc: Disc,
@@ -207,9 +251,11 @@ impl Default for Doc {
         Doc {
             mode: Mode::Photos,
             paper: "4x6".into(),
+            landscape: false,
             layout: Layout::Borderless,
             auto_rotate: true,
             photos: Vec::new(),
+            placements: Vec::new(),
             margin_mm: 3.0,
             disc: Disc::default(),
             disc_page_mm: None,
