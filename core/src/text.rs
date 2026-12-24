@@ -3,7 +3,7 @@
 use crate::model::FontFamily;
 use ab_glyph::{point, Font, FontVec, GlyphId, OutlineCurve, Point};
 use ab_glyph_rasterizer::Rasterizer;
-use image::RgbImage;
+use crate::color::Rgb16;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
@@ -92,7 +92,7 @@ pub enum TextPath {
 }
 
 /// Draws `text` at `em_px` pixels per em.
-pub fn draw_text(canvas: &mut RgbImage, font: &FontVec, text: &str, em_px: f32, color: [u8; 3], path: TextPath) {
+pub fn draw_text(canvas: &mut Rgb16, font: &FontVec, text: &str, em_px: f32, color: [u16; 3], path: TextPath) {
     let scale = em_px / font.units_per_em().unwrap_or(1000.0);
     let half_cap = 0.35 * em_px;
 
@@ -138,7 +138,7 @@ pub fn draw_text(canvas: &mut RgbImage, font: &FontVec, text: &str, em_px: f32, 
     }
 }
 
-fn fill_outline(canvas: &mut RgbImage, curves: &[OutlineCurve], tf: impl Fn(Point) -> Point, color: [u8; 3]) {
+fn fill_outline(canvas: &mut Rgb16, curves: &[OutlineCurve], tf: impl Fn(Point) -> Point, color: [u16; 3]) {
     let curves: Vec<OutlineCurve> = curves
         .iter()
         .map(|c| match *c {
@@ -187,7 +187,7 @@ fn fill_outline(canvas: &mut RgbImage, curves: &[OutlineCurve], tf: impl Fn(Poin
         }
         let p = canvas.get_pixel_mut(px as u32, py as u32);
         for k in 0..3 {
-            p[k] = (p[k] as f32 * (1.0 - a) + color[k] as f32 * a).round() as u8;
+            p[k] = (p[k] as f32 * (1.0 - a) + color[k] as f32 * a).round() as u16;
         }
     });
 }
@@ -203,10 +203,10 @@ mod tests {
             eprintln!("no system font found; skipping");
             return;
         };
-        let mut img = RgbImage::from_pixel(400, 400, image::Rgb([255, 255, 255]));
+        let mut img = Rgb16::from_pixel(400, 400, image::Rgb([65535; 3]));
         draw_text(&mut img, &font, "HELLO", 40.0, [0, 0, 0], TextPath::ArcTop { cx: 200.0, cy: 200.0, r: 150.0 });
-        let dark_top = img.enumerate_pixels().filter(|(_, y, p)| *y < 120 && p[0] < 128).count();
-        let dark_bottom = img.enumerate_pixels().filter(|(_, y, p)| *y > 280 && p[0] < 128).count();
+        let dark_top = img.enumerate_pixels().filter(|(_, y, p)| *y < 120 && p[0] < 32768).count();
+        let dark_bottom = img.enumerate_pixels().filter(|(_, y, p)| *y > 280 && p[0] < 32768).count();
         assert!(dark_top > 200, "arc-top text lands at the top ({dark_top})");
         assert_eq!(dark_bottom, 0);
     }

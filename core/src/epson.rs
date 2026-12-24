@@ -17,7 +17,7 @@ use std::path::Path;
 
 type Options = BTreeMap<String, String>;
 
-const MEDIA: &str = "EPIJ_Medi";
+pub const MEDIA: &str = "EPIJ_Medi";
 const QUALITY: &str = "EPIJ_Qual";
 const RESOLUTION: &str = "Resolution";
 const COLOR_SETTINGS: &str = "EPIJ_CMat";
@@ -162,6 +162,30 @@ pub fn complete(ppd: &Ppd, user: &Options, borderless: bool, opts: &mut Options)
     if ppd.option("EPIJ_OSCMProf").is_some() {
         opts.insert("AP_ColorMatchingMode".into(), "AP_VendorColorMatching".into());
         opts.insert("APCustomColorMatchingProfile".into(), if adobe { "AdobeRGB" } else { "sRGB" }.into());
+    }
+}
+
+/// The colour profile Epson supplies for a paper, found by its name: "Photo Paper Glossy" goes
+/// with "EPSON L8050 Series Photo Glossy".
+pub fn paper_profile<'a>(ppd: &'a Ppd, media: &str) -> Option<&'a str> {
+    let words = |name: &str| {
+        let name = name.to_lowercase();
+        let mut words: Vec<String> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !["", "epson", "paper"].contains(w)).map(String::from).collect();
+        words.sort();
+        words
+    };
+    let paper = words(&ppd.option(MEDIA)?.choice(media)?.label);
+    let of_profile = |name: &str| words(name.strip_prefix(ppd.nickname.as_str()).unwrap_or(name));
+    ppd.profiles.iter().find(|(name, _)| of_profile(name) == paper).map(|(_, file)| file.as_str())
+}
+
+/// Makes driver and printer pass on the colour numbers as they are, for pages that are already
+/// converted with a [`paper_profile`]. To be called after [`complete`].
+pub fn leave_colors_alone(ppd: &Ppd, opts: &mut Options) {
+    for (key, value) in [(COLOR_SETTINGS, "3"), (EPSON_LUT, "0"), ("EPIJ_OSCMProf", "2"), ("APCustomColorMatchingProfile", "AdobeRGB")] {
+        if ppd.option(key).is_none_or(|o| o.choice(value).is_some()) {
+            opts.insert(key.into(), value.into());
+        }
     }
 }
 

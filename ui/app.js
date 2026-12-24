@@ -1,7 +1,7 @@
 'use strict';
 // Lustre UI. All layout and rendering happens in Rust (core/); this file only edits
 // the document, shows the preview Rust returns, and calls print commands.
-// free.js has everything specific to the free layout.
+// free.js has everything specific to the free layout, edit.js the photo editor.
 
 const invoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
 const $ = (s, el = document) => el.querySelector(s);
@@ -9,6 +9,9 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+/** Whether two settings are alike, whatever the order of their parts. */
+const same = (a, b) => a === b || (!!a && !!b && typeof a === 'object' && typeof b === 'object'
+  && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => same(a[k], b[k])));
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
 const LAYOUTS = [
@@ -41,7 +44,16 @@ const ICON = {
 
 // ------------------------------------------------------------------ state
 
-const noAdjust = () => ({ brightness: 0, contrast: 0, saturation: 0, grayscale: false, sepia: false, sharpness: 0, blur: 0, transparency: 0 });
+/** Every setting of the photo editor at zero: the same fields as Adjust in core/src/model.rs. */
+const noAdjust = () => ({
+  exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
+  temperature: 0, tint: 0, vibrance: 0, saturation: 0, grayscale: false, sepia: false,
+  curves: { rgb: [], red: [], green: [], blue: [] },
+  mixer: Array.from({ length: 8 }, () => ({ hue: 0, saturation: 0, luminance: 0 })),
+  grading: { ...Object.fromEntries(['shadows', 'midtones', 'highlights'].map(k => [k, { hue: 0, saturation: 0, luminance: 0 }])), balance: 0 },
+  fade: 0, clarity: 0, texture: 0, dehaze: 0, vignette: 0, grain: 0, blur: 0, sharpness: 0, transparency: 0,
+  spots: [],
+});
 
 const newPhoto = path => ({
   path, copies: 1, rotation: 0, fit: 'fill', zoom: 1, cx: 0.5, cy: 0.5, adjust: noAdjust(),
@@ -71,6 +83,12 @@ const S = {
   pageMM: [101.6, 152.4],
   cells: [],
   guides: [],        // snap lines to show: { axis, at }
+  editing: false,    // the photo editor is open
+  panels: {},        // its folded and unfolded panels
+  looks: {},         // path -> { key, thumb }: pictures of edited photos
+  colors: 'screen',  // who converts colours for the printer: see Colors in core/src/cups.rs
+  lighter: 0,        // print brightness, -100 to 100
+  proof: false,      // show pages and photos the way they'll look on paper
   papers: [],
   printers: [], printer: null, details: null,
   userOpts: {},      // printer -> { optionKey: value, '@media:<paperId>': value }
@@ -83,7 +101,11 @@ const S = {
 
 function mergeDoc(saved) {
   const d = defaultDoc();
-  const photo = p => p && Object.assign(newPhoto(p.path), p, { adjust: Object.assign(noAdjust(), p.adjust) });
+  const photo = p => {
+    if (!p) return p;
+    const { brightness, ...adjust } = p.adjust ?? {}; // older versions had brightness instead of exposure
+    return Object.assign(newPhoto(p.path), p, { adjust: Object.assign(noAdjust(), brightness ? { exposure: +(brightness * 0.022).toFixed(2) } : {}, adjust) });
+  };
   const photos = (saved.photos || []).map(photo);
   return Object.assign(d, saved, {
     photos,
@@ -103,6 +125,10 @@ function keepPhotos(pass) {
 const selPhoto = () => (S.doc.mode === 'disc' ? S.doc.disc.photo : S.doc.photos[S.sel]) || null;
 /** What zooming and cropping act on: one print in the free layout, otherwise the photo. */
 const selFrame = () => (isFree() ? selItem() : selPhoto());
+/** Where the selected photo is on the sheet, if it's on the one that shows. */
+const selCell = () => S.cells.find(c => (S.doc.mode === 'disc' ? c.target.kind === 'disc' : isFree() ? c.item === S.item : c.target.kind === 'photo' && c.target.index === S.sel));
+/** The paper's colour profile while the print preview is on. */
+const proofFile = () => (S.proof && S.plan?.colors === 'screen' ? S.plan.profile : null);
 const targetPhoto = t => (t.kind === 'disc' ? S.doc.disc.photo : S.doc.photos[t.index]) || null;
 const currentPaper = () => S.papers.find(p => p.id === S.doc.paper);
 const opt = key => S.details?.options.find(o => o.key === key);
@@ -123,6 +149,9 @@ async function init() {
     S.advOpen = !!prefs.advOpen;
     S.unit = UNITS[prefs.unit] ? prefs.unit : 'cm';
     S.keep = prefs.keep ?? true;
+    S.panels = prefs.panels || {};
+    S.colors = prefs.colors || 'screen';
+    S.lighter = prefs.lighter || 0;
   }
   S.papers = await invoke('papers').catch(() => []);
   syncPageSize();
@@ -140,6 +169,7 @@ async function init() {
   refresh();
   await loadPrinters();
   forget(); // undo starts here, not at the empty document
+  for (const p of S.doc.photos) await updateLook(p);
 }
 
 async function loadPrinters(refreshDriver = false) {
@@ -222,7 +252,9 @@ const updatePlanSoon = debounce(updatePlan, 120);
 async function updatePlan() {
   if (!S.printer || !S.details) { S.plan = null; syncPrinterValues(); return; }
   try {
-    S.plan = await invoke('plan_options', { doc: S.doc, printer: S.printer, options: effectiveOptions() });
+    const before = proofFile();
+    S.plan = await invoke('plan_options', { doc: S.doc, printer: S.printer, options: effectiveOptions(), colors: S.colors });
+    if (proofFile() !== before) schedulePreview();
   } catch {
     S.plan = null;
   }
@@ -234,6 +266,7 @@ async function updatePlan() {
 const pv = { busy: false, dirty: false };
 
 function schedulePreview() {
+  if (S.editing) { editChanged(); return; }
   pv.dirty = true;
   if (!pv.busy) pumpPreview();
 }
@@ -248,7 +281,7 @@ async function pumpPreview() {
   const sharp = Math.min(2400, Math.round(Math.max(st.width, st.height) * (window.devicePixelRatio || 1)));
   const maxPx = drag ? Math.min(sharp, PREVIEW_WHILE_DRAGGING) : sharp;
   try {
-    applyPreview(await invoke('render_preview', { doc: S.doc, page: S.page, max_px: maxPx }));
+    applyPreview(await invoke('render_preview', { doc: S.doc, page: S.page, max_px: maxPx, proof: proofFile() }));
   } catch (e) {
     toast(String(e), 'error');
   }
@@ -319,7 +352,10 @@ function renderAll() {
 }
 
 function renderChrome() {
-  $$('#modeSwitch button').forEach(b => b.classList.toggle('on', b.dataset.mode === S.doc.mode));
+  $$('#modeSwitch button').forEach(b => b.classList.toggle('on', b.dataset.mode === (S.editing ? 'edit' : S.doc.mode)));
+  const proof = $('#proofBtn');
+  proof.classList.toggle('on', !!proofFile());
+  proof.title = S.plan?.colors === 'screen' ? 'Shows what your paper and ink can do, with the colour profile the print is made with' : 'Only for prints that match the screen: see Printer → Colours';
 
   const pill = $('#printerPill');
   const info = printerInfo();
@@ -355,6 +391,7 @@ function renderLibrary() {
   box.hidden = !photos.length;
   const disc = S.doc.mode === 'disc';
   const discPath = S.doc.disc.photo?.path;
+  const mark = '<span class="edited" title="Edited"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 5h6M12 5h2M2 11h2M8 11h6"/><circle cx="10" cy="5" r="1.8"/><circle cx="6" cy="11" r="1.8"/></svg></span>';
   box.innerHTML = photos.map((p, i) => {
     const m = S.meta[p.path] || {};
     const cls = ['thumb',
@@ -363,7 +400,8 @@ function renderLibrary() {
       disc && p.path === discPath ? 'sel on-disc' : ''].join(' ');
     const badge = disc ? '' : !p.copies ? 'Skip' : p.copies > 1 ? `×${p.copies}` : '';
     return `<div class="${cls}" data-i="${i}" title="${esc(m.name)}${disc ? ' — click to put on the disc' : ''}">`
-      + (m.thumb ? `<img src="${m.thumb}" alt="">` : '')
+      + (m.thumb ? `<img src="${S.looks[p.path]?.thumb ?? m.thumb}" alt="">` : '')
+      + (S.looks[p.path] ? mark : '')
       + (badge ? `<span class="badge">${badge}</span>` : '')
       + `<button type="button" class="x" data-action="remove" data-i="${i}" title="Remove">✕</button></div>`;
   }).join('');
@@ -372,18 +410,24 @@ function renderLibrary() {
 function renderStage() {
   const empty = S.doc.mode === 'photos' && !S.doc.photos.length;
   $('#emptyState').hidden = !empty;
-  $('#page').hidden = empty;
+  $('#page').hidden = empty || S.editing;
+  ['#editor', '#editBar', '#editFooter'].forEach(id => { $(id).hidden = !S.editing; });
+  $('#printBar').hidden = S.editing;
+  $('#proofBtn').hidden = empty || S.doc.mode === 'disc';
+  $('#stage').classList.toggle('editing', S.editing);
   $('#page').classList.toggle('disc', S.doc.mode === 'disc');
   $('#undo').hidden = empty && !past.length;
   const info = $('#stageInfo');
-  info.hidden = empty;
-  if (S.doc.mode === 'photos') {
+  info.hidden = empty || S.editing;
+  if (S.editing) {
+    placeEdit();
+  } else if (S.doc.mode === 'photos') {
     const layout = isFree() ? 'Free layout' : LAYOUTS.find(l => l.id === S.doc.layout)?.name ?? '';
     info.textContent = `${currentPaper()?.name ?? S.doc.paper} · ${layout}`;
   } else {
     info.textContent = 'CD/DVD · printable ring shown in colour';
   }
-  const showPager = !empty && S.pages > 1;
+  const showPager = !empty && !S.editing && S.pages > 1;
   $('#pager').hidden = !showPager;
   $('#pageLabel').textContent = `Sheet ${S.page + 1} of ${S.pages}`;
   $('#prevPage').disabled = S.page <= 0;
@@ -416,17 +460,15 @@ const rotateButtons = () =>
   `<span style="display:flex;gap:2px"><button type="button" class="icon-btn" data-action="rotate" data-delta="-90" title="Rotate left">${ICON.rotl}</button>`
   + `<button type="button" class="icon-btn" data-action="rotate" data-delta="90" title="Rotate right">${ICON.rotr}</button></span>`;
 
+/** What's changed most often, right next to the sheet. The editor has everything else. */
 function adjustBlock(p) {
-  const a = p.adjust, tone = a.sepia ? 'sepia' : a.grayscale ? 'bw' : 'colour';
-  return `<h4>Colour</h4>
-    ${seg('ui.tone', [{ v: 'colour', l: 'Colour' }, { v: 'bw', l: 'B&amp;W' }, { v: 'sepia', l: 'Sepia' }], tone, 'full')}
-    ${slider('Brightness', 'sel.adjust.brightness', -100, 100, 1, a.brightness, 'signed', false, 0)}
-    ${slider('Contrast', 'sel.adjust.contrast', -100, 100, 1, a.contrast, 'signed', false, 0)}
-    ${slider('Saturation', 'sel.adjust.saturation', -100, 100, 1, a.saturation, 'signed', tone !== 'colour', 0)}
-    ${slider('Sharpness', 'sel.adjust.sharpness', 0, 100, 1, a.sharpness, 'plain', false, 0)}
-    <h4>Effects</h4>
-    ${slider('Blur', 'sel.adjust.blur', 0, 100, 1, a.blur, 'plain', false, 0)}
-    ${slider('Transparency', 'sel.adjust.transparency', 0, 100, 1, a.transparency, 'plain', false, 0)}`;
+  const a = p.adjust, grey = a.grayscale || a.sepia;
+  return `<h4>Look</h4>
+    <button type="button" class="btn full edit-btn" data-action="edit">${icon('<path d="M2 4.5h7M13 4.5h1M2 11.5h1M7 11.5h7"/><circle cx="11" cy="4.5" r="1.8"/><circle cx="5" cy="11.5" r="1.8"/>')} Edit photo…</button>
+    ${tune('Exposure', 'exposure', { min: -4, max: 4, step: 0.05 })}
+    ${tune('Contrast', 'contrast')}
+    ${tune('Saturation', 'saturation', { off: grey })}
+    ${S.doc.mode === 'disc' ? '' : tune('Transparency', 'transparency', { min: 0 })}`;
 }
 
 function layoutSection() {
@@ -474,8 +516,7 @@ function photoSection() {
     ${placing}
     ${adjustBlock(p)}
     <div class="btn-row">
-      <button type="button" class="btn small" data-action="reset-photo">Reset</button>
-      <button type="button" class="btn small" data-action="adjust-all" title="Copy the colour and effect settings to every photo">Apply to all</button>
+      <button type="button" class="btn small" data-action="reset-photo" title="Undo crop and edits">Reset</button>
       <button type="button" class="btn small danger" data-action="remove-selected" title="${isFree() ? 'Take this print off the sheet' : 'Remove this photo'}">Remove</button>
     </div>
   </section>`;
@@ -553,7 +594,11 @@ function printerSection() {
   if (r.media_type) html += optRow('Paper type', r.media_type, '@media', disc);
   if (r.quality) html += optRow('Quality', r.quality, r.quality, false);
   if (r.source && !disc && (opt(r.source)?.choices.length ?? 0) > 1) html += optRow('Paper source', r.source, r.source, false);
-  html += '<div id="planWarnings"></div>';
+  html += `<div class="row" id="colorsRow"><span>Colours</span>${seg('ui.colors', [{ v: 'screen', l: 'Match screen' }, { v: 'printer', l: /epson/i.test(d.nickname) ? 'Epson look' : 'Printer’s own' }], S.colors)}</div>
+    <div id="colorNote"></div>
+    <label class="slider tune long" title="Only changes the print, not what you see here. For screens that are brighter than paper."><span>Print brightness</span><input type="range" min="-100" max="100" step="1" value="${S.lighter}" data-bind="ui.lighter" data-type="number" data-default="0"><input type="number" class="val" min="-100" max="100" value="${S.lighter}" data-bind="ui.lighter" data-type="number"></label>
+    <div class="btn-row"><button type="button" class="link" data-action="match-paper">Match screen to paper…</button></div>
+    <div id="planWarnings"></div>`;
 
   const managed = new Set([...(d.managed || []), r.media_type, r.quality, r.source].filter(Boolean));
   const groups = {};
@@ -569,12 +614,13 @@ function printerSection() {
 function renderInspector() {
   const body = $('#inspector');
   const top = body.scrollTop;
-  body.innerHTML = (S.doc.mode === 'photos'
+  body.innerHTML = S.editing ? editSections() : (S.doc.mode === 'photos'
     ? layoutSection() + (isFree() ? sizeSection() : '') + photoSection()
     : discSection() + discPhotoSection() + textSection()) + printerSection();
   body.scrollTop = top;
   syncItem();
   syncPrinterValues();
+  syncEdit();
 }
 
 /** The qualities the driver has for a paper type; all of them if it doesn't say. */
@@ -598,6 +644,17 @@ function syncPrinterValues() {
   });
   const w = $('#planWarnings');
   if (w) w.innerHTML = (S.plan?.warnings || []).map(x => `<p class="hint warn">${esc(x)}</p>`).join('');
+  const note = $('#colorNote');
+  if (note) {
+    // Without a profile for the paper there's only one way to print.
+    const choice = !!S.plan?.profile;
+    $('#colorsRow').hidden = !choice;
+    note.innerHTML = !S.plan ? '' : !choice
+      ? '<p class="hint">There’s no colour profile for this paper type, so the printer converts the colours its own way.</p>'
+      : S.colors === 'screen'
+        ? '<p class="hint">Lustre converts the colours with the maker’s profile for this paper. Turn on <b>Print preview</b> to see the result.</p>'
+        : '<p class="hint">The printer adjusts the colours to its maker’s taste. The preview can’t show that.</p>';
+  }
   const s = $('#sends');
   if (s) s.textContent = Object.entries(planned).map(([k, v]) => `${k}=${v}`).join('  ') || '(printer defaults)';
 }
@@ -605,8 +662,8 @@ function syncPrinterValues() {
 // ------------------------------------------------------------------ editing
 
 const savePrefs = debounce(() => {
-  const { doc, printer, userOpts, copies, advOpen, unit, keep } = S;
-  invoke('save_prefs', { prefs: { v: 1, doc, printer, userOpts, copies, advOpen, unit, keep } }).catch(() => {});
+  const { doc, printer, userOpts, copies, advOpen, unit, keep, panels, colors, lighter } = S;
+  invoke('save_prefs', { prefs: { v: 1, doc, printer, userOpts, copies, advOpen, unit, keep, panels, colors, lighter } }).catch(() => {});
 }, 600);
 
 /** Something in the document changed. */
@@ -616,6 +673,7 @@ function refresh() {
   savePrefs();
   rememberSoon();
   renderChrome();
+  updateLookSoon();
 }
 
 // Undo keeps whole documents as text. Changes in quick succession, like a moving slider, count
@@ -647,6 +705,9 @@ function stepHistory(from, to) {
   saved = JSON.stringify(S.doc);
   S.sel = Math.min(Math.max(S.sel, 0), S.doc.photos.length - 1);
   if (!selItem()) S.item = -1;
+  if (S.editing && !selPhoto()) { closeEditor(); return; }
+  ed.spot = -1;
+  S.doc.photos.forEach(updateLook);
   syncPageSize();
   renderAll();
   refresh();
@@ -696,6 +757,22 @@ function setBind(path, value) {
     pageChanged();
     return;
   }
+  if (path === 'ui.colors' || path === 'ui.lighter') {
+    S[path.slice(3)] = value;
+    updatePlanSoon();
+    savePrefs();
+    return;
+  }
+  if (path === 'edit.curve' || path === 'edit.mix') {
+    ed[path.slice(5)] = value;
+    renderInspector();
+    return;
+  }
+  if (path === 'edit.structure') {
+    ed.show = value ? 'structure' : 'photo';
+    showEdit();
+    return;
+  }
   if (path === 'ui.tone') {
     Object.assign(selPhoto().adjust, { grayscale: value === 'bw', sepia: value === 'sepia' });
     renderInspector();
@@ -724,7 +801,7 @@ function setBind(path, value) {
 
 function readInput(el) {
   if (el.dataset.type === 'bool') return el.checked;
-  if (el.dataset.type === 'number') return parseFloat(el.value);
+  if (el.dataset.type === 'number') return clamp(parseFloat(el.value), +(el.min || -Infinity), +(el.max || Infinity));
   return el.value;
 }
 
@@ -734,6 +811,11 @@ function addCopies(photo, delta) {
 
 function selectPhoto(i) {
   S.sel = i;
+  if (S.editing) {
+    if (isFree()) S.item = S.doc.placements.findIndex(p => p.photo === i);
+    openPhoto();
+    return;
+  }
   if (isFree()) {
     const prints = S.doc.placements;
     const here = prints.findIndex(p => p.photo === i && p.page === S.page);
@@ -760,7 +842,9 @@ function showPage(i) {
 }
 
 function setDiscPhoto(path) {
-  if (S.doc.disc.photo?.path !== path) S.doc.disc.photo = newPhoto(path);
+  // On the disc, a photo starts with the edits it has in the library.
+  if (S.doc.disc.photo?.path !== path) S.doc.disc.photo = { ...newPhoto(path), adjust: structuredClone(S.doc.photos.find(p => p.path === path)?.adjust ?? noAdjust()) };
+  if (S.editing) openPhoto();
   renderLibrary();
   renderInspector();
   refresh();
@@ -773,6 +857,7 @@ async function removePhoto(i) {
   if (S.sel >= S.doc.photos.length) S.sel = S.doc.photos.length - 1;
   S.item = -1;
   S.page = Math.min(S.page, Math.max(0, S.pages - 1));
+  if (S.editing) { if (selPhoto()) openPhoto(); else closeEditor(); }
   if (isFree()) await arrange();
   renderAll();
   refresh();
@@ -840,7 +925,7 @@ function doPrint() {
   if (!canPrint()) return;
   if (!S.printer) return toast('No printer found. Add your Epson in System Settings → Printers & Scanners.', 'error');
   busy('print', async () => {
-    const r = await invoke('print_doc', { doc: S.doc, request: { printer: S.printer, options: effectiveOptions(), copies: S.copies } });
+    const r = await invoke('print_doc', { doc: S.doc, request: { printer: S.printer, options: effectiveOptions(), copies: S.copies, colors: S.colors, lighter: S.lighter } });
     toast(`Sent to ${printerLabel()}`, 'ok');
     (r.warnings || []).forEach(w => toast(w, 'warn', 7000));
     watchJob(r.job_id);
@@ -850,7 +935,7 @@ function doPrint() {
 function doDialog() {
   if (!canPrint()) return;
   busy('dialog', async () => {
-    await invoke('print_dialog', { doc: S.doc, printer: S.printer, options: effectiveOptions() });
+    await invoke('print_dialog', { doc: S.doc, printer: S.printer, options: effectiveOptions(), lighter: S.lighter });
   });
 }
 
@@ -899,6 +984,8 @@ function toast(msg, kind = 'info', ms = 3800) {
 
 function bindStatic() {
   $$('#modeSwitch button').forEach(b => b.addEventListener('click', () => {
+    if (b.dataset.mode === 'edit') { if (!S.editing) openEditor(); return; }
+    closeEditor();
     if (S.doc.mode === b.dataset.mode) return;
     S.doc.mode = b.dataset.mode;
     S.page = 0;
@@ -917,7 +1004,20 @@ function bindStatic() {
   $('#redoBtn').addEventListener('click', redo);
   $('#printerPill').addEventListener('click', () => $('#inspector .card:last-child')?.scrollIntoView({ behavior: 'smooth' }));
 
+  bindEditor();
+  $('#proofBtn').addEventListener('click', () => {
+    if (S.plan?.colors !== 'screen') {
+      toast(S.plan?.profile ? 'The printer’s own colours can’t be previewed. Under Printer, set Colours to “Match screen”.' : 'There’s no colour profile for this paper type. Choose a photo paper under Printer → Paper type.', 'info', 6000);
+      return;
+    }
+    S.proof = !S.proof;
+    $('#stage').classList.toggle('proofing', S.proof);
+    renderChrome();
+    schedulePreview();
+  });
+
   // Library
+  $('#thumbs').addEventListener('dblclick', e => { if (e.target.closest('.thumb') && !e.target.closest('.x') && !S.editing) openEditor(); });
   $('#thumbs').addEventListener('click', e => {
     const x = e.target.closest('[data-action="remove"]');
     if (x) { e.stopPropagation(); removePhoto(+x.dataset.i); return; }
@@ -934,8 +1034,9 @@ function bindStatic() {
     const el = e.target;
     if (el.dataset.measure) { setMeasure(el.dataset.measure, parseFloat(el.value)); return; }
     if (!el.dataset.bind || el.tagName === 'SELECT') return;
-    if (el.type === 'range') el.nextElementSibling.textContent = FMT[el.dataset.fmt || 'plain'](parseFloat(el.value));
+    if (el.type === 'range' && el.nextElementSibling?.tagName === 'OUTPUT') el.nextElementSibling.textContent = FMT[el.dataset.fmt || 'plain'](parseFloat(el.value));
     if (el.type === 'checkbox') return; // handled on change
+    if (el.type === 'number' && !Number.isFinite(parseFloat(el.value))) return; // still typing
     setBind(el.dataset.bind, readInput(el));
   });
   inspector.addEventListener('change', e => {
@@ -947,6 +1048,7 @@ function bindStatic() {
       return;
     }
     if (el.dataset.measure) { syncItem(true); return; }
+    if (el.classList.contains('val')) { el.value = readInput(el) || 0; syncTune(el); return; }
     remember();
     if (el.dataset.actionChange === 'item-size') { setStandardSize(el.value); return; }
     if (el.dataset.actionChange === 'item-sheet') { moveToSheet(el.value); return; }
@@ -1013,8 +1115,11 @@ function bindStatic() {
         renderInspector();
         refresh();
         break;
-      case 'adjust-all':
-        if (p) { S.doc.photos.forEach(q => { q.adjust = { ...p.adjust }; }); toast('Applied to all photos', 'ok'); refresh(); }
+      case 'edit':
+        openEditor();
+        break;
+      case 'match-paper':
+        $('#matchDialog').showModal();
         break;
       case 'remove-selected':
         if (isFree()) await removeItem();
@@ -1053,7 +1158,7 @@ function bindStatic() {
     }
   };
   inspector.addEventListener('click', onClick);
-  $('.print-bar').addEventListener('click', onClick);
+  $('#printBar').addEventListener('click', onClick);
 
   // Page: select, drag to pan, scroll to zoom. In the free layout, drags move and resize: see free.js.
   const cells = $('#cells');
@@ -1087,6 +1192,7 @@ function bindStatic() {
     if (drag?.kind) endItemDrag();
     else if (drag) { drag = null; refresh(); }
   };
+  cells.addEventListener('dblclick', e => { if (e.target.closest('.cell')) openEditor(); });
   cells.addEventListener('pointerup', endDrag);
   cells.addEventListener('pointercancel', endDrag);
   // Clicking beside the prints or the page lets go of the selection.
@@ -1105,14 +1211,17 @@ function bindStatic() {
   }, { passive: false });
 
   // Dialog
-  $$('#diagDialog [data-close]').forEach(b => b.addEventListener('click', () => $('#diagDialog').close()));
+  $$('dialog [data-close]').forEach(b => b.addEventListener('click', () => b.closest('dialog').close()));
   $('#diagCopy').addEventListener('click', async () => {
     try { await navigator.clipboard.writeText($('#diagText').textContent); toast('Copied', 'ok'); } catch { toast('Select the text and press ⌘C', 'warn'); }
   });
 
   // Keyboard
   document.addEventListener('keydown', e => {
+    if ($('dialog[open]')) return;
     const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName);
+    // A slider only needs the arrow keys for itself.
+    if (S.editing && editKey(e, typing && (e.target.type !== 'range' || e.key.startsWith('Arrow')))) return;
     const mod = e.metaKey || e.ctrlKey;
     const k = e.key.toLowerCase();
     if (mod && k === 'o') { e.preventDefault(); addViaDialog(); }
@@ -1129,17 +1238,18 @@ function bindStatic() {
       e.preventDefault();
       const mm = e.shiftKey ? 10 : 1;
       nudge({ ArrowLeft: -mm, ArrowRight: mm }[e.key] || 0, { ArrowUp: -mm, ArrowDown: mm }[e.key] || 0);
-    } else if (selItem() && e.key === 'Escape') selectItem(-1);
+    } else if (k === 'e' && !mod && selPhoto() && !S.editing) openEditor();
+    else if (selItem() && e.key === 'Escape') selectItem(-1);
     else if (e.key === 'ArrowRight') showPage(S.page + 1);
     else if (e.key === 'ArrowLeft') showPage(S.page - 1);
   });
 
   // Window resize: refit now, re-render sharper after.
   const sharpen = debounce(schedulePreview, 250);
-  window.addEventListener('resize', () => { sizePage(); renderAids(); sharpen(); });
+  window.addEventListener('resize', () => { if (S.editing) placeEdit(); else { sizePage(); renderAids(); } sharpen(); });
   // The rulers follow the page once it has settled at its new size, and the colour scheme.
   $('#page').addEventListener('transitionend', renderAids);
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', renderAids);
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { renderAids(); syncEdit(); });
 
   // Files dragged in from Finder.
   const webview = window.__TAURI__.webview?.getCurrentWebview?.();
@@ -1153,4 +1263,5 @@ function bindStatic() {
   document.addEventListener('drop', e => e.preventDefault());
 }
 
-init().catch(e => toast(`Startup failed: ${e}`, 'error', 10000));
+// Once free.js and edit.js are there too.
+document.addEventListener('DOMContentLoaded', () => init().catch(e => toast(`Startup failed: ${e}`, 'error', 10000)));

@@ -8,7 +8,7 @@ use crate::layout;
 use crate::model::{Doc, Layout, Mode};
 use crate::paper::{self, Paper};
 use crate::ppd::{self, PageSize, Ppd, PpdOption};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
@@ -300,6 +300,17 @@ fn choose(opt: &PpdOption, pred: impl Fn(&str) -> bool) -> Option<String> {
     opt.choices.iter().find(|c| pred(&c.label) || pred(&c.key)).map(|c| c.key.clone())
 }
 
+/// Who turns colours into ink.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Colors {
+    /// The printer, with its maker's idea of a nice photo.
+    #[default]
+    Printer,
+    /// Lustre, to match the screen, with the profile its maker measured for the paper.
+    Screen,
+}
+
 /// The exact `-o key=value` options for a job.
 #[derive(Clone, Debug, Serialize)]
 pub struct Plan {
@@ -312,14 +323,18 @@ pub struct Plan {
     pub dpi: f32,
     /// Corrects for the driver enlarging the page, where prints must have an exact size.
     pub mount: Option<Mount>,
+    /// What was asked for, or what's possible with this paper.
+    pub colors: Colors,
+    /// The colour profile (a file) that says how this paper shows colours, if there is one.
+    pub profile: Option<String>,
     pub warnings: Vec<String>,
 }
 
 /// Starts from the user's choices and sets everything the document dictates
 /// (paper size, borderless, CD/DVD tray) so the two can't disagree, then the
 /// resolution and colour settings the driver needs for that paper.
-pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>) -> Plan {
-    let mut plan = Plan { options: BTreeMap::new(), page_size: None, borderless: false, dpi: PRINT_DPI, mount: None, warnings: Vec::new() };
+pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>, colors: Colors) -> Plan {
+    let mut plan = Plan { options: BTreeMap::new(), page_size: None, borderless: false, dpi: PRINT_DPI, mount: None, colors: Colors::Printer, profile: None, warnings: Vec::new() };
     let opts = &mut plan.options;
     for (k, v) in user {
         if ppd.option(k).is_some_and(|o| o.choice(v).is_some()) {
@@ -420,6 +435,13 @@ pub fn plan(ppd: &Ppd, doc: &Doc, user: &BTreeMap<String, String>) -> Plan {
 
     epson::complete(ppd, user, borderless, opts);
     if epson::is_epson(ppd) {
+        let media = opts.get(epson::MEDIA).cloned().unwrap_or_default();
+        let in_color = opts.get("EPIJ_Ink_").is_none_or(|v| v != "0");
+        plan.profile = epson::paper_profile(ppd, &media).filter(|_| in_color).map(String::from);
+        if colors == Colors::Screen && plan.profile.is_some() {
+            epson::leave_colors_alone(ppd, opts);
+            plan.colors = Colors::Screen;
+        }
         let resolution = opts.get("Resolution").and_then(|r| epson::dpi(r)).unwrap_or(PRINT_DPI);
         // The driver enlarges borderless pages. Rendering them that much finer avoids a second
         // resampling; in the free layout the page is made larger instead, to keep sizes exact.
@@ -541,7 +563,7 @@ mod tests {
         user.insert("EPIJ_Medi".to_string(), "92".to_string());
         user.insert("EPIJ_Qual".to_string(), "306".to_string());
         user.insert("Bogus".to_string(), "1".to_string());
-        let p = plan(&epson(), &doc, &user);
+        let p = plan(&epson(), &doc, &user, Colors::Printer);
         assert_eq!(p.options.get("PageSize").map(String::as_str), Some("EPKG.NMgn"));
         assert_eq!(p.options.get("EPIJ_PSrc").map(String::as_str), Some("3"));
         assert_eq!(p.options.get("EPIJ_Size").map(String::as_str), Some("74"));
@@ -557,7 +579,7 @@ mod tests {
     #[test]
     fn bordered_a4_plan() {
         let doc = Doc { paper: "a4".into(), layout: Layout::Four, ..Default::default() };
-        let p = plan(&epson(), &doc, &BTreeMap::new());
+        let p = plan(&epson(), &doc, &BTreeMap::new(), Colors::Printer);
         assert_eq!(p.options.get("PageSize").map(String::as_str), Some("A4"));
         assert_eq!(p.options.get("PageRegion").map(String::as_str), Some("A4"));
         assert_eq!(p.options.get("EPIJ_PSrc").map(String::as_str), Some("2"));
@@ -576,17 +598,17 @@ mod tests {
             placements: vec![crate::model::Placement { x, y: 20.0, w: 50.0, h: 50.0, ..Default::default() }],
             ..Default::default()
         };
-        let inside = plan(&epson(), &doc("4x6", 10.0), &glossy);
+        let inside = plan(&epson(), &doc("4x6", 10.0), &glossy, Colors::Printer);
         assert_eq!((inside.page_size.as_deref(), inside.options["EPIJ_PSrc"].as_str()), (Some("EPKG"), "2"));
         assert_eq!((inside.borderless, inside.dpi, inside.mount), (false, 720.0, None), "printed as it is");
 
-        let edge = plan(&epson(), &doc("4x6", 0.0), &glossy);
+        let edge = plan(&epson(), &doc("4x6", 0.0), &glossy, Colors::Printer);
         assert_eq!((edge.page_size.as_deref(), edge.options["EPIJ_PSrc"].as_str()), (Some("EPKG.NMgn"), "3"));
         let mount = edge.mount.expect("makes up for the driver's enlargement");
         assert!(edge.borderless && edge.dpi == 720.0 && mount.w == 3053 && edge.warnings.is_empty());
 
         // The driver has no borderless A5, and would quietly lower the quality.
-        let a5 = plan(&epson(), &doc("a5", 0.0), &glossy);
+        let a5 = plan(&epson(), &doc("a5", 0.0), &glossy, Colors::Printer);
         assert_eq!((a5.page_size.as_deref(), a5.options["EPIJ_PSrc"].as_str(), a5.mount), (Some("A5"), "2", None));
         assert_eq!(a5.warnings.len(), 1);
     }
@@ -594,7 +616,7 @@ mod tests {
     #[test]
     fn disc_plan_switches_tray_and_back() {
         let doc = Doc { mode: Mode::Disc, ..Default::default() };
-        let p = plan(&epson(), &doc, &BTreeMap::new());
+        let p = plan(&epson(), &doc, &BTreeMap::new(), Colors::Printer);
         assert_eq!(p.options.get("PageSize").map(String::as_str), Some("EPCD"));
         assert_eq!(p.options.get("EPIJ_PSrc").map(String::as_str), Some("25"));
         assert_eq!(p.options.get("EPIJ_FdSo").map(String::as_str), Some("2"));
@@ -605,7 +627,7 @@ mod tests {
 
         // Back to photos with stale disc choices remembered: they get reset.
         let photos = Doc::default();
-        let p2 = plan(&epson(), &photos, &p.options);
+        let p2 = plan(&epson(), &photos, &p.options, Colors::Printer);
         assert_eq!(p2.options.get("EPIJ_FdSo").map(String::as_str), Some("11"));
         assert_eq!(p2.options.get("EPIJ_Medi").map(String::as_str), Some("0"));
     }
@@ -668,12 +690,12 @@ mod tests {
         let user = |list: &[(&str, &str)]| list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
         let doc = Doc { paper: "4x6".into(), layout: Layout::Borderless, ..Default::default() };
         let glossy = ("MediaType", "photographic-high-gloss");
-        let p = plan(&ppd, &doc, &user(&[glossy]));
+        let p = plan(&ppd, &doc, &user(&[glossy]), Colors::Printer);
         assert_eq!(p.options, user(&[("PageSize", "4x6.Fullbleed"), glossy, ("cupsPrintQuality", "High")]));
         assert_eq!((p.dpi, p.mount.is_none(), p.warnings.len()), (720.0, true, 0));
-        let p = plan(&ppd, &doc, &user(&[glossy, ("cupsPrintQuality", "Normal")]));
+        let p = plan(&ppd, &doc, &user(&[glossy, ("cupsPrintQuality", "Normal")]), Colors::Printer);
         assert_eq!((p.dpi, p.options["cupsPrintQuality"].as_str()), (360.0, "Normal"), "the user's choice counts");
-        assert_eq!(plan(&ppd, &doc, &BTreeMap::new()).dpi, 360.0);
+        assert_eq!(plan(&ppd, &doc, &BTreeMap::new(), Colors::Printer).dpi, 360.0);
 
         let d = details("Epson", &ppd, OptionSource::Ppd);
         let label = d.options.iter().find(|o| o.key == "MediaType").unwrap().choice(glossy.1).unwrap().label.as_str();
@@ -683,8 +705,28 @@ mod tests {
     }
 
     #[test]
+    fn matching_the_screen_needs_a_profile_for_the_paper() {
+        let doc = Doc { paper: "4x6".into(), layout: Layout::Borderless, ..Default::default() };
+        let on = |media: &str, colors| plan(&epson(), &doc, &BTreeMap::from([("EPIJ_Medi".to_string(), media.to_string())]), colors);
+        let p = on("92", Colors::Screen);
+        assert_eq!((p.colors, p.profile.as_deref()), (Colors::Screen, Some("/Profiles/Ultra Glossy.icc")));
+        // The numbers have to arrive as they are, but on the same paper and in the same quality.
+        assert_eq!(p.options.get("EPIJ_CMat").map(String::as_str), Some("3"));
+        assert_eq!(p.options.get("APCustomColorMatchingProfile").map(String::as_str), Some("AdobeRGB"));
+        let photo = on("92", Colors::Printer);
+        assert_eq!((photo.colors, photo.profile), (Colors::Printer, p.profile));
+        for key in ["EPIJ_Medi", "EPIJ_Qual", "Resolution", "PageSize"] {
+            assert_eq!(photo.options.get(key), p.options.get(key), "{key}");
+        }
+        assert_eq!(on("12", Colors::Screen).profile.as_deref(), Some("/Profiles/Matte.icc"));
+        // "Standard" isn't a paper, so nothing changes on plain paper.
+        let plain = on("0", Colors::Screen);
+        assert_eq!((plain.colors, &plain.profile, &plain.options), (Colors::Printer, &None, &on("0", Colors::Printer).options));
+    }
+
+    #[test]
     fn no_driver_info_means_custom_media() {
-        let p = plan(&Ppd::default(), &Doc::default(), &BTreeMap::new());
+        let p = plan(&Ppd::default(), &Doc::default(), &BTreeMap::new(), Colors::Printer);
         assert_eq!(p.options.get("media").map(String::as_str), Some("Custom.101.6x152.4mm"));
         assert_eq!(p.dpi, PRINT_DPI);
     }

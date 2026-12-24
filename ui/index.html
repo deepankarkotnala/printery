@@ -13,6 +13,7 @@
       <div class="brand" data-tauri-drag-region><img src="icon.png" alt="Lustre" width="20" height="20"> Lustre</div>
       <div class="segmented" id="modeSwitch" role="tablist" aria-label="Mode">
         <button type="button" data-mode="photos" role="tab">Photos</button>
+        <button type="button" data-mode="edit" role="tab" title="Edit the selected photo (E)">Edit</button>
         <button type="button" data-mode="disc" role="tab">CD / DVD</button>
       </div>
       <div class="right" data-tauri-drag-region>
@@ -43,6 +44,19 @@
         <div class="cells" id="cells"></div>
         <div class="guides" id="guides"></div>
       </div>
+      <div class="editor" id="editor" hidden>
+        <img id="editImg" alt="" hidden>
+        <div class="shade" id="shade" title="The dimmed parts don't fit on the print" hidden><i></i></div>
+        <svg id="editMarks"></svg>
+        <div class="brush" id="brush" hidden></div>
+      </div>
+      <div class="pager edit-bar" id="editBar" hidden>
+        <button type="button" data-zoom="fit" title="The whole photo (Z)">Fit</button>
+        <button type="button" data-zoom="full" title="One photo pixel per screen pixel (Z, or double-click)">100%</button>
+        <span id="zoomInfo" title="Size on screen. Pinch, or scroll with ⌘, to zoom."></span>
+        <button type="button" data-show="before" title="The photo without your edits. Or hold \ for a moment.">Before</button>
+      </div>
+      <button type="button" class="proof" id="proofBtn" hidden><i></i>Print preview</button>
       <div class="undo" id="undo" hidden>
         <button type="button" id="undoBtn" title="Undo (⌘Z)" aria-label="Undo"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3L2.5 6.5 6 10"/><path d="M3 6.5h6.5a3.5 3.5 0 0 1 0 7H7"/></svg></button>
         <button type="button" id="redoBtn" title="Redo (⇧⌘Z)" aria-label="Redo"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3l3.5 3.5L10 10"/><path d="M13 6.5H6.5a3.5 3.5 0 0 0 0 7H9"/></svg></button>
@@ -68,7 +82,14 @@
 
     <aside class="inspector">
       <div class="inspector-body" id="inspector"></div>
-      <footer class="print-bar">
+      <footer class="print-bar" id="editFooter" hidden>
+        <div class="btn-row spread">
+          <button type="button" class="btn" data-edit="reset" title="Back to the photo as it came">Reset</button>
+          <button type="button" class="btn" data-edit="all" title="Give every photo these edits, except for spots">Copy to all photos</button>
+        </div>
+        <div class="main"><button type="button" class="btn primary" data-edit="done">Done</button></div>
+      </footer>
+      <footer class="print-bar" id="printBar">
         <div class="summary"><span id="summary"></span><span id="summaryRight"></span></div>
         <div class="main">
           <div class="stepper" title="Copies of the whole job">
@@ -95,8 +116,22 @@
     <footer><button type="button" class="btn" id="diagCopy">Copy</button><button type="button" class="btn primary" data-close>Done</button></footer>
   </dialog>
 
+  <dialog id="matchDialog" class="match">
+    <div class="white">
+      <h3>Match your screen to paper</h3>
+      <ol>
+        <li>In System Settings → Displays, turn off <b>True Tone</b>, <b>Night Shift</b> and automatic brightness. They change what you see, but not the photo.</li>
+        <li>Hold a blank sheet of your photo paper next to this white area, in the light in which you'll look at your prints.</li>
+        <li>Change the Mac's brightness with <b>F1</b> and <b>F2</b> until this white looks as bright as the paper.</li>
+      </ol>
+      <p>Leave it there while you edit. With <b>Print preview</b> on, a photo then looks on screen as it will on paper.</p>
+      <button type="button" class="btn primary" data-close>Done</button>
+    </div>
+  </dialog>
+
   <script src="dev-mock.js"></script>
-  <script src="free.js"></script>
   <script src="app.js"></script>
+  <script src="free.js"></script>
+  <script src="edit.js"></script>
 </body>
 </html>

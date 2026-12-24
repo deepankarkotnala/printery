@@ -1,9 +1,11 @@
 //! Renders a whole document into a print-ready PDF.
 
+use crate::color::{Output, Space};
+use crate::heal::healed;
 use crate::imaging::{self, SourceImage};
 use crate::layout;
-use crate::model::{Doc, Mode};
-use crate::pdf::{self, PdfPage};
+use crate::model::{Doc, Mode, Photo, Spot};
+use crate::pdf::{self, PdfPage, Pixels};
 use crate::render::{self, RenderOptions};
 use crate::text::Fonts;
 use image::{imageops, RgbImage};
@@ -14,13 +16,21 @@ use std::path::Path;
 /// [`crate::cups::Plan::dpi`] instead: photo modes work from a 720 dpi raster.
 pub const PRINT_DPI: f32 = 360.0;
 
+/// Colours of saved files: what print shops expect, and larger than sRGB.
+const FILE_SPACE: Space = Space::AdobeRgb;
+
 /// Where the finished pages go.
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
     /// Into a file: the pages are the way round they were designed.
     File,
     /// To the printer: upright, the way the paper is fed.
-    Printer(Option<Mount>),
+    Printer {
+        mount: Option<Mount>,
+        output: Output,
+        /// -100 to 100: prints darker or lighter than on screen, to make up for a screen that's
+        /// brighter than paper.
+        lighter: f32,
+    },
 }
 
 /// A page larger than the paper, for drivers that enlarge borderless pages so the ink
@@ -45,24 +55,23 @@ impl Mount {
     }
 }
 
-pub fn build_pdf(doc: &Doc, fonts: &mut Fonts, dpi: f32, target: Target) -> Result<Vec<u8>, String> {
+pub fn build_pdf(doc: &Doc, fonts: &mut Fonts, dpi: f32, target: &Target) -> Result<Vec<u8>, String> {
     if doc.mode == Mode::Photos && layout::print_count(doc) == 0 {
         return Err("Add at least one photo (with copies > 0) first.".into());
     }
-    let (w_mm, h_mm) = if target == Target::File { layout::page_size(doc)? } else { layout::paper_size(doc)? };
+    let (w_mm, h_mm) = if matches!(target, Target::File) { layout::page_size(doc)? } else { layout::paper_size(doc)? };
     let to_pt = |mm: f32| mm / 25.4 * 72.0;
 
     // Copies of the same photo sit next to each other, so remembering the last
     // full-resolution decode avoids decoding it again for every cell.
-    let mut last: Option<(String, SourceImage)> = None;
-    let mut src = |path: &str| -> Result<SourceImage, String> {
-        if let Some((p, img)) = &last {
-            if p == path {
-                return Ok(img.clone());
-            }
+    let mut last: Option<(String, Vec<Spot>, SourceImage)> = None;
+    let mut src = |photo: &Photo| -> Result<SourceImage, String> {
+        if let Some((_, _, img)) = last.as_ref().filter(|(path, spots, _)| *path == photo.path && *spots == photo.adjust.spots) {
+            return Ok(img.clone());
         }
-        let img = imaging::load(Path::new(path), None)?;
-        last = Some((path.to_string(), img.clone()));
+        last = None; // a full-size photo takes a lot of memory: one at a time
+        let img = healed(imaging::load(Path::new(&photo.path), None)?, &photo.adjust.spots);
+        last = Some((photo.path.clone(), photo.adjust.spots.clone(), img.clone()));
         Ok(img)
     };
 
@@ -73,25 +82,33 @@ pub fn build_pdf(doc: &Doc, fonts: &mut Fonts, dpi: f32, target: Target) -> Resu
         if doc.mode == Mode::Photos && r.cells.is_empty() {
             continue; // nothing on this sheet of a free layout
         }
-        let mut image = r.image;
-        if let Target::Printer(mount) = target {
-            if layout::is_landscape(doc) {
-                image = imageops::rotate90(&image);
+        let (image, pixels) = match target {
+            Target::File => {
+                let image = Output::Space(FILE_SPACE).finish(&r.image, 0.0);
+                let jpeg = imaging::encode_jpeg(&image, 95, None)?;
+                (image, Pixels::Jpeg(jpeg))
             }
-            if let Some(m) = mount {
-                image = m.apply(&image);
+            Target::Printer { mount, output, lighter } => {
+                let mut image = output.finish(&r.image, *lighter);
+                drop(r);
+                if layout::is_landscape(doc) {
+                    image = imageops::rotate90(&image);
+                }
+                if let Some(m) = mount {
+                    image = m.apply(&image);
+                }
+                let pixels = Pixels::exact(&image);
+                (image, pixels)
             }
-        }
+        };
         let (px_w, px_h) = image.dimensions();
-        pages.push(PdfPage {
-            jpeg: imaging::encode_jpeg(&image, 95, true)?,
-            px_w,
-            px_h,
-            w_pt: to_pt(w_mm),
-            h_pt: to_pt(h_mm),
-        });
+        pages.push(PdfPage { pixels, px_w, px_h, w_pt: to_pt(w_mm), h_pt: to_pt(h_mm) });
     }
-    Ok(pdf::write_pdf(&pages, pdf::system_srgb_profile().as_deref()))
+    let space = match target {
+        Target::File => FILE_SPACE,
+        Target::Printer { output, .. } => output.space(),
+    };
+    Ok(pdf::write_pdf(&pages, Some(space.icc())))
 }
 
 /// Paper size in points (for the native print dialog).
@@ -123,11 +140,12 @@ mod tests {
         let at = |page| Placement { page, x: 10.0, y: 10.0, w: 40.0, h: 30.0, ..Default::default() };
         let doc = Doc { layout: Layout::Free, landscape: true, photos: vec![photo], placements: vec![at(0), at(2)], ..Default::default() };
         let pages = |target| {
-            let pdf = build_pdf(&doc, &mut Fonts::default(), 50.0, target).unwrap();
+            let pdf = build_pdf(&doc, &mut Fonts::default(), 50.0, &target).unwrap();
             String::from_utf8_lossy(&pdf).matches("/MediaBox [0 0 ").count()
                 + if String::from_utf8_lossy(&pdf).contains("/MediaBox [0 0 288 432]") { 100 } else { 0 }
         };
-        assert_eq!(pages(Target::Printer(None)), 102, "two upright 4 × 6 in pages");
+        let printer = Target::Printer { mount: None, output: Output::Space(Space::AdobeRgb), lighter: 0.0 };
+        assert_eq!(pages(printer), 102, "two upright 4 × 6 in pages");
         assert_eq!(pages(Target::File), 2, "two landscape ones");
         let _ = std::fs::remove_file(file);
     }

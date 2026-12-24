@@ -3,12 +3,17 @@
 //! Writes `job.pdf` and `job.options` (one `key=value` per line).
 //!
 //! Besides the grid layouts, `layout` can be `disc`, or `free:x,y,w,h[,tilt]` in millimetres
-//! (several, for several prints). `landscape` turns the page.
+//! (several, for several prints). `landscape` turns the page, and `screen` matches the screen's
+//! colours instead of leaving them to the printer.
 
+use lustre_core::color::{Output, Space};
+use lustre_core::cups::{self, Colors};
 use lustre_core::model::{Doc, Layout, Mode, Photo, Placement};
-use lustre_core::{cups, job, text::Fonts};
+use lustre_core::paper_profile::PaperProfile;
+use lustre_core::{job, text::Fonts};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +32,7 @@ fn main() -> Result<(), String> {
     if let Some(p) = details.papers.iter().find(|p| p.id == *paper) {
         doc.margin_mm = p.margin_mm;
     }
+    let mut colors = Colors::Printer;
     for word in words {
         if let Some(numbers) = word.strip_prefix("free:") {
             let n: Vec<f32> = numbers.split(',').filter_map(|n| n.parse().ok()).collect();
@@ -37,14 +43,20 @@ fn main() -> Result<(), String> {
             (doc.mode, doc.disc.photo) = (Mode::Disc, doc.photos.first().cloned());
         } else if word == "landscape" {
             doc.landscape = true;
+        } else if word == "screen" {
+            colors = Colors::Screen;
         } else {
             doc.layout = serde_json::from_value::<Layout>(word.as_str().into()).map_err(|e| e.to_string())?;
         }
     }
 
-    let plan = cups::plan(&ppd, &doc, &user);
+    let plan = cups::plan(&ppd, &doc, &user, colors);
+    let output = match (plan.colors, &plan.profile) {
+        (Colors::Screen, Some(file)) => Output::Ink(Arc::new(PaperProfile::open(Path::new(file))?)),
+        _ => Output::Space(Space::AdobeRgb),
+    };
     let started = std::time::Instant::now();
-    let pdf = job::build_pdf(&doc, &mut Fonts::default(), plan.dpi, job::Target::Printer(plan.mount))?;
+    let pdf = job::build_pdf(&doc, &mut Fonts::default(), plan.dpi, &job::Target::Printer { mount: plan.mount, output, lighter: 0.0 })?;
 
     let out = PathBuf::from(out);
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;

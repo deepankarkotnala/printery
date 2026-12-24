@@ -62,31 +62,105 @@ pub enum Fit {
     Fit,
 }
 
+/// What the photo editor does to a photo. The file itself never changes. Sliders run from -100
+/// to 100 or from 0 to 100 unless noted, and 0 always means "leave it alone".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Adjust {
-    /// -100..=100
-    pub brightness: f32,
-    /// -100..=100
+    /// In stops, -4 to 4: each one doubles or halves the light.
+    pub exposure: f32,
     pub contrast: f32,
-    /// -100..=100
+    /// Bright areas, without flattening what's in them.
+    pub highlights: f32,
+    /// Dark areas, likewise.
+    pub shadows: f32,
+    /// Where white begins.
+    pub whites: f32,
+    /// Where black begins.
+    pub blacks: f32,
+
+    /// Cooler to warmer.
+    pub temperature: f32,
+    /// Greener to more magenta.
+    pub tint: f32,
+    /// Saturation for muted colours first, going easy on skin.
+    pub vibrance: f32,
     pub saturation: f32,
     pub grayscale: bool,
     /// Brown tint; wins over `grayscale`.
     pub sepia: bool,
-    /// 0..=100
-    pub sharpness: f32,
-    /// 0..=100
+    pub curves: Curves,
+    /// Red, orange, yellow, green, aqua, blue, purple and magenta, each on its own.
+    pub mixer: [Mix; 8],
+    pub grading: Grading,
+
+    /// The faded look: black becomes grey, like an old print.
+    pub fade: f32,
+    /// Contrast between neighbouring areas.
+    pub clarity: f32,
+    /// Contrast of fine structures.
+    pub texture: f32,
+    pub dehaze: f32,
+    /// Darker or brighter towards the corners of the print.
+    pub vignette: f32,
+    pub grain: f32,
     pub blur: f32,
-    /// 0..=100: how much of the paper, or of a print underneath, shows through.
+    pub sharpness: f32,
+    /// How much of the paper, or of a print underneath, shows through.
     pub transparency: f32,
+
+    pub spots: Vec<Spot>,
 }
 
-impl Adjust {
-    /// Whether every pixel keeps its colour (sharpness, blur and transparency aside).
-    pub fn keeps_colors(&self) -> bool {
-        self.brightness == 0.0 && self.contrast == 0.0 && self.saturation == 0.0 && !self.grayscale && !self.sepia
-    }
+/// Tone curves: points `[in, out]` from 0 (black) to 1 (white), in order. None means straight.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Curves {
+    pub rgb: Vec<[f32; 2]>,
+    pub red: Vec<[f32; 2]>,
+    pub green: Vec<[f32; 2]>,
+    pub blue: Vec<[f32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mix {
+    /// Towards the neighbouring colour.
+    pub hue: f32,
+    pub saturation: f32,
+    pub luminance: f32,
+}
+
+/// Tints dark, medium and bright areas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Grading {
+    pub shadows: Tone,
+    pub midtones: Tone,
+    pub highlights: Tone,
+    /// Whether more counts as dark (-) or as bright (+).
+    pub balance: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tone {
+    /// Degrees around the colour wheel (Oklch): 30 red, 110 yellow, 145 green, 265 blue.
+    pub hue: f32,
+    pub saturation: f32,
+    pub luminance: f32,
+}
+
+/// Something to cover up with another part of the photo. Positions are fractions of the
+/// upright photo's width and height, the radius of its longer side.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spot {
+    /// A dab, or a brush stroke through several points.
+    pub points: Vec<[f32; 2]>,
+    pub radius: f32,
+    /// From here to the part it's covered with.
+    pub from: [f32; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

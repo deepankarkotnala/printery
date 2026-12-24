@@ -1,31 +1,33 @@
 //! Renders sample pages to PNG + a PDF so the output can be inspected without a printer.
 //! `cargo run -p lustre-core --example render_demo -- <out-dir>`
 
-use image::{Rgb, RgbImage};
+use image::Rgb;
+use lustre_core::color::{from_srgb, store, Output, Rgb16, Space};
 use lustre_core::model::*;
 use lustre_core::render::{render_page, RenderOptions};
 use lustre_core::text::{draw_text, Fonts, TextPath};
 use std::path::PathBuf;
 
 fn sample_photo(path: &PathBuf, w: u32, h: u32, label: &str, hue: u8, fonts: &mut Fonts) {
-    let mut img = RgbImage::from_fn(w, h, |x, y| {
+    let srgb = |c: [u8; 3]| Rgb(store(from_srgb(c)));
+    let mut img = Rgb16::from_fn(w, h, |x, y| {
         let t = x as f32 / w as f32;
         let s = y as f32 / h as f32;
-        Rgb([(40.0 + 180.0 * t) as u8, (60.0 + 120.0 * s) as u8, hue])
+        srgb([(40.0 + 180.0 * t) as u8, (60.0 + 120.0 * s) as u8, hue])
     });
     // A sun in the top-left corner shows orientation at a glance.
     for y in 0..h {
         for x in 0..w {
             let (dx, dy) = (x as f32 - w as f32 * 0.2, y as f32 - h as f32 * 0.25);
             if dx * dx + dy * dy < (h as f32 * 0.12).powi(2) {
-                img.put_pixel(x, y, Rgb([255, 214, 10]));
+                img.put_pixel(x, y, srgb([255, 214, 10]));
             }
         }
     }
     if let Some(f) = fonts.get(FontFamily::Sans, true) {
-        draw_text(&mut img, &f, label, h as f32 * 0.18, [255, 255, 255], TextPath::Straight { cx: w as f32 / 2.0, cy: h as f32 * 0.6 });
+        draw_text(&mut img, &f, label, h as f32 * 0.18, [65535; 3], TextPath::Straight { cx: w as f32 / 2.0, cy: h as f32 * 0.6 });
     }
-    img.save(path).unwrap();
+    Output::Space(Space::Srgb).finish(&img, 0.0).save(path).unwrap();
 }
 
 fn main() {
@@ -38,7 +40,7 @@ fn main() {
     sample_photo(&port, 1000, 1500, "PORTRAIT", 90, &mut fonts);
     let p = |path: &PathBuf| Photo { path: path.to_string_lossy().into_owned(), ..Default::default() };
 
-    let mut src = |path: &str| lustre_core::imaging::load(std::path::Path::new(path), Some(1600));
+    let mut src = |photo: &Photo| lustre_core::imaging::load(std::path::Path::new(&photo.path), Some(1600));
     let preview = RenderOptions { dpi: 100.0, preview: true, hq: true };
 
     let cases: Vec<(&str, Doc)> = vec![
@@ -63,11 +65,11 @@ fn main() {
     for (name, doc) in &cases {
         let t = std::time::Instant::now();
         let r = render_page(doc, 0, &preview, &mut src, &mut fonts).unwrap();
-        r.image.save(out.join(format!("{name}.png"))).unwrap();
+        Output::Space(Space::Srgb).finish(&r.image, 0.0).save(out.join(format!("{name}.png"))).unwrap();
         println!("{name}: {:?} in {:?}, cells: {}", r.image.dimensions(), t.elapsed(), r.cells.len());
     }
     let t = std::time::Instant::now();
-    let pdf = lustre_core::job::build_pdf(&cases[2].1, &mut fonts, lustre_core::job::PRINT_DPI, lustre_core::job::Target::File).unwrap();
+    let pdf = lustre_core::job::build_pdf(&cases[2].1, &mut fonts, lustre_core::job::PRINT_DPI, &lustre_core::job::Target::File).unwrap();
     std::fs::write(out.join("fourup_a4.pdf"), &pdf).unwrap();
     println!("print PDF (A4 @ 360 dpi): {} KB in {:?}", pdf.len() / 1024, t.elapsed());
 }

@@ -1871,11 +1871,13 @@ dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
  "base64 0.22.1",
+ "bytemuck",
  "fast_image_resize",
+ "flate2",
  "image",
  "jpeg-encoder",
+ "moxcms",
  "plist",
- "qcms",
  "serde",
  "serde_json",
  "ttf-parser",
@@ -2562,12 +2564,6 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
-
-[[package]]
-name = "qcms"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edecfcd5d755a5e5d98e24cf43113e7cdaec5a070edd0f6b250c03a573da30fa"
 
 [[package]]
 name = "quick-error"

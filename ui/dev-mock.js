@@ -121,12 +121,12 @@
       ctx.translate((p.x + p.w / 2) * s, (p.y + p.h / 2) * s);
       ctx.rotate((p.tilt + p.rotation) * Math.PI / 180);
       ctx.globalAlpha = 1 - adjust.transparency / 100;
-      if (adjust.grayscale || adjust.sepia) ctx.filter = adjust.sepia ? 'sepia(1)' : 'grayscale(1)';
+      ctx.filter = edits(adjust);
       paintPhoto(ctx, path, -pw / 2, -ph / 2, pw, ph);
       ctx.restore();
       return {
         x: p.x / w, y: p.y / h, w: p.w / w, h: p.h / h, tilt: p.tilt, item: p.item, size_mm: [p.w, p.h],
-        target: { kind: 'photo', index: p.photo }, crop_w: 0.8, crop_h: 1, cx: p.cx, cy: p.cy, ppi: p.photo === 3 ? 118 : 400,
+        target: { kind: 'photo', index: p.photo }, crop_w: 0.8, crop_h: 1, cx: p.cx, cy: p.cy, turn: p.rotation, ppi: p.photo === 3 ? 118 : 400,
       };
     });
     return { pages, page, w_mm: w, h_mm: h, image: cv.toDataURL('image/jpeg', 0.9), cells };
@@ -180,10 +180,25 @@
     return { pages: 1, page: 0, w_mm: 120, h_mm: 120, image: cv.toDataURL('image/jpeg', 0.9), cells };
   }
 
-  function thumb(path) {
-    const cv = canvas(240, 180);
-    paintPhoto(cv.getContext('2d'), path, 0, 0, 240, 180);
+  function thumb(path, adjust) {
+    const cv = canvas(240, 180), ctx = cv.getContext('2d');
+    if (adjust) ctx.filter = edits(adjust);
+    paintPhoto(ctx, path, 0, 0, 240, 180);
     return cv.toDataURL('image/jpeg', 0.85);
+  }
+
+  /** Very roughly what the editor's most important settings do, in browsers that have canvas filters. */
+  const edits = a => `brightness(${2 ** (a.exposure * 0.45)}) contrast(${1 + a.contrast / 200}) saturate(${1 + (a.saturation + a.vibrance / 2) / 100}) ${a.sepia ? 'sepia(1)' : a.grayscale ? 'grayscale(1)' : ''}`;
+
+  function editShow({ photo, view }) {
+    const [x, y, w, h] = view.part, [pw, ph] = view.size, cv = canvas(pw, ph), ctx = cv.getContext('2d', { willReadFrequently: true });
+    if (view.show !== 'before') ctx.filter = edits(photo.adjust);
+    paintPhoto(ctx, photo.path, -x / w * pw, -y / h * ph, pw / w, ph / h);
+    const small = canvas(120, 90), g = small.getContext('2d');
+    g.drawImage(cv, 0, 0, 120, 90);
+    const px = g.getImageData(0, 0, 120, 90).data, bins = [0, 1, 2].map(() => Array(256).fill(0));
+    for (let i = 0; i < px.length; i += 4) bins.forEach((b, k) => { b[px[i + k]]++; });
+    return { image: cv.toDataURL('image/jpeg', 0.9), histogram: { red: bins[0], green: bins[1], blue: bins[2], white: 0, black: 0 }, sharp: true };
   }
 
   const demoPhotos = ['IMG_2041.HEIC', 'IMG_2044.HEIC', 'beach-sunset.jpg', 'family-2026.jpg', 'IMG_2107.JPG', 'mountains.jpg', 'birthday-cake.png']
@@ -206,13 +221,14 @@
     papers: () => PAPERS,
     list_printers: () => [{ name: 'EPSON_L8050_Series', description: 'EPSON L8050 Series', is_default: true, state: 'idle' }],
     printer_details: () => DETAILS,
-    plan_options: ({ doc, options }) => {
+    plan_options: ({ doc, options, colors }) => {
       const disc = doc.mode === 'disc';
       const o = Object.assign({ PageSize: disc ? 'EPCD' : 'EPKG', EPIJ_PSrc: disc ? '25' : doc.layout === 'borderless' ? '3' : '2' }, options, disc ? { EPIJ_Medi: '26', EPIJ_FdSo: '2' } : {});
       // Like the real planner: a quality this paper doesn't have becomes its best one.
       const available = DETAILS.qualities[o.EPIJ_Medi ?? '0'];
       if (!available.includes(o.EPIJ_Qual ?? '303')) o.EPIJ_Qual = available.at(-1);
-      return { options: o, page_size: 'EPKG', warnings: [] };
+      const profile = !disc && (o.EPIJ_Medi ?? '0') !== '0' ? '/mock/Photo Glossy.icc' : null;
+      return { options: o, page_size: 'EPKG', colors: profile ? colors : 'printer', profile, warnings: [] };
     },
     load_photos: ({ paths }) => paths.map(path => {
       DIMS[path] = DIMS[path] || [4032, 3024];
@@ -221,6 +237,11 @@
     pick_photos: () => demoPhotos.slice(0, 3),
     arrange,
     render_preview: preview,
+    edit_show: editShow,
+    edit_auto: ({ photo }) => ({ ...photo.adjust, exposure: 0.3, contrast: 8, shadows: 20, vibrance: 12 }),
+    edit_neutral: () => [-12, 4],
+    edit_cover: () => [0.12, 0.03],
+    edited_thumb: ({ photo }) => thumb(photo.path, photo.adjust),
     print_doc: () => ({ job_id: 'EPSON_L8050_Series-42', options: {}, warnings: [] }),
     job_active: () => false,
     diagnostics: () => '(diagnostics are only available in the app)',

@@ -69,6 +69,8 @@ pub struct Ppd {
     pub sizes: Vec<PageSize>,
     /// The driver's built-in presets ("Photo on Epson Ultra Glossy", …): option → choice.
     pub presets: Vec<BTreeMap<String, String>>,
+    /// Colour profiles that come with the driver: name → file.
+    pub profiles: Vec<(String, String)>,
     /// Folder with Epson's data files for this printer model, if the PPD names one.
     pub machine_data: Option<String>,
     /// Filled in from `machine_data`; empty when the driver doesn't say.
@@ -196,6 +198,7 @@ pub fn parse(text: &str) -> Ppd {
             "EPIJDriverBasePath" => driver_dir = Some(unquote(&s.value)),
             "EPIJMachineBundleName" => machine = Some(unquote(&s.value)),
             "APPrinterPreset" => ppd.presets.push(preset(&s.value)),
+            "cupsICCProfile" => ppd.profiles.push((translate(s.translation), unquote(&s.value).to_string())),
             "OpenUI" | "JCLOpenUI" => {
                 let key = s.option.trim_start_matches('*').to_string();
                 let label = if s.translation.is_empty() { key.clone() } else { translate(s.translation) };
@@ -327,6 +330,9 @@ pub(crate) const SAMPLE_EPSON: &str = r#"*PPD-Adobe: "4.3"
 *NickName: "EPSON L8050 Series"
 *EPIJDriverBasePath: "/Library/Printers/EPSON/InkjetPrinter2"
 *EPIJMachineBundleName: "EP22C0604W.data"
+*cupsICCProfile ..1/EPSON L8050 Series Standard: "/Profiles/Standard.icc"
+*cupsICCProfile ..2/EPSON L8050 Series Ultra Glossy: "/Profiles/Ultra Glossy.icc"
+*cupsICCProfile ..7/EPSON L8050 Series Matte: "/Profiles/Matte.icc"
 *APPrinterPreset Preset_0_1_3_0/Photo on Plain paper: "
 *EPIJ_Medi 0
 *EPIJ_Qual 304

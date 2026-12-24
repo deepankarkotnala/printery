@@ -1,17 +1,86 @@
-//! A minimal PDF writer: one full-page JPEG per page, tagged sRGB.
+//! A minimal PDF writer: one full-page picture per page, with its colour profile.
 //! The PDF's page size is exactly the paper size, so CUPS prints it 1:1.
 
+use crate::color::by_rows;
+use flate2::{Compress, Compression, FlushCompress};
+use image::RgbImage;
 use std::fmt::Write as _;
 
+/// A page's picture, compressed.
+pub enum Pixels {
+    Jpeg(Vec<u8>),
+    /// Every pixel exactly as it was, packed like in a PNG file.
+    Exact(Vec<u8>),
+}
+
+impl Pixels {
+    /// Packs a picture without losing anything, on all processor cores.
+    pub fn exact(img: &RgbImage) -> Self {
+        const ROWS: usize = 128;
+        const BASE: u64 = 65521;
+        let line = img.width() as usize * 3;
+        let raw = img.as_raw();
+        let mut parts: Vec<Option<(Vec<u8>, u32, usize)>> = Vec::new();
+        parts.resize_with((img.height() as usize).div_ceil(ROWS), || None);
+        let last = parts.len() - 1;
+        by_rows(&mut parts, 1, 1, |i, part| {
+            // Neighbouring pixels are alike, so the difference to the one above packs better.
+            let rows = i * ROWS..((i + 1) * ROWS).min(img.height() as usize);
+            let mut data = Vec::with_capacity(rows.len() * (line + 1));
+            for y in rows {
+                data.push(2);
+                let row = &raw[y * line..(y + 1) * line];
+                match y {
+                    0 => data.extend_from_slice(row),
+                    _ => data.extend(row.iter().zip(&raw[(y - 1) * line..]).map(|(v, above)| v.wrapping_sub(*above))),
+                }
+            }
+            let mut packed = Vec::with_capacity(data.len() + data.len() / 8 + 1024);
+            let flush = if i == last { FlushCompress::Finish } else { FlushCompress::Sync };
+            Compress::new(Compression::new(3), false).compress_vec(&data, &mut packed, flush).expect("there's room for the result");
+            // Checksum (Adler-32) of this part alone.
+            let (mut a, mut b) = (1u64, 0u64);
+            for chunk in data.chunks(5000) {
+                chunk.iter().for_each(|v| { a += *v as u64; b += a; });
+                (a, b) = (a % BASE, b % BASE);
+            }
+            part[0] = Some((packed, (b << 16 | a) as u32, data.len()));
+        });
+        let mut out = vec![0x78, 0x01];
+        let (mut a, mut b) = (1u64, 0u64);
+        for (packed, sum, len) in parts.into_iter().flatten() {
+            out.extend(packed);
+            let (a2, b2) = ((sum & 0xffff) as u64, (sum >> 16) as u64);
+            b = (b + b2 + (len as u64 % BASE) * (a + BASE - 1)) % BASE;
+            a = (a + a2 + BASE - 1) % BASE;
+        }
+        out.extend(((b << 16 | a) as u32).to_be_bytes());
+        Pixels::Exact(out)
+    }
+
+    fn data(&self) -> &[u8] {
+        match self {
+            Pixels::Jpeg(d) | Pixels::Exact(d) => d,
+        }
+    }
+
+    fn filter(&self, width: u32) -> String {
+        match self {
+            Pixels::Jpeg(_) => "/Filter /DCTDecode".into(),
+            Pixels::Exact(_) => format!("/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns {width} >>"),
+        }
+    }
+}
+
 pub struct PdfPage {
-    pub jpeg: Vec<u8>,
+    pub pixels: Pixels,
     pub px_w: u32,
     pub px_h: u32,
     pub w_pt: f32,
     pub h_pt: f32,
 }
 
-/// `icc` is an sRGB profile; without one the images are DeviceRGB.
+/// `icc` says what the colour numbers mean; without it the images are DeviceRGB.
 pub fn write_pdf(pages: &[PdfPage], icc: Option<&[u8]>) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut offsets: Vec<usize> = Vec::new(); // index = object number - 1
@@ -68,14 +137,15 @@ pub fn write_pdf(pages: &[PdfPage], icc: Option<&[u8]>) -> Vec<u8> {
         begin(&mut out, &mut offsets, img);
         out.extend_from_slice(
             format!(
-                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {color_space} /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {color_space} /BitsPerComponent 8 {} /Length {} >>\nstream\n",
                 p.px_w,
                 p.px_h,
-                p.jpeg.len()
+                p.pixels.filter(p.px_w),
+                p.pixels.data().len()
             )
             .as_bytes(),
         );
-        out.extend_from_slice(&p.jpeg);
+        out.extend_from_slice(p.pixels.data());
         out.extend_from_slice(b"\nendstream\nendobj\n");
     }
 
@@ -94,26 +164,15 @@ fn fmt_num(v: f32) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// The system's sRGB profile, embedded so ColorSync maps colours correctly.
-pub fn system_srgb_profile() -> Option<Vec<u8>> {
-    [
-        "/System/Library/ColorSync/Profiles/sRGB Profile.icc",
-        "C:/Windows/System32/spool/drivers/color/sRGB Color Space Profile.icm",
-        "/usr/share/color/icc/colord/sRGB.icc",
-    ]
-    .iter()
-    .find_map(|p| std::fs::read(p).ok())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn xref_offsets_point_at_objects() {
-        let page = PdfPage { jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9], px_w: 1, px_h: 1, w_pt: 288.0, h_pt: 432.0 };
+        let page = || PdfPage { pixels: Pixels::Jpeg(vec![0xFF, 0xD8, 0xFF, 0xD9]), px_w: 1, px_h: 1, w_pt: 288.0, h_pt: 432.0 };
         for icc in [None, Some(&b"fakeicc"[..])] {
-            let pdf = write_pdf(&[page_clone(&page), page_clone(&page)], icc);
+            let pdf = write_pdf(&[page(), page()], icc);
             let find = |needle: &[u8]| pdf.windows(needle.len()).rposition(|w| w == needle).unwrap();
             let tail = &pdf[find(b"startxref
 ") + 10..];
@@ -129,7 +188,21 @@ mod tests {
         }
     }
 
-    fn page_clone(p: &PdfPage) -> PdfPage {
-        PdfPage { jpeg: p.jpeg.clone(), px_w: p.px_w, px_h: p.px_h, w_pt: p.w_pt, h_pt: p.h_pt }
+    #[test]
+    fn exact_pixels_come_back_exactly() {
+        // More rows than fit in one part, with every kind of value.
+        let img = RgbImage::from_fn(37, 300, |x, y| image::Rgb([(x * y % 256) as u8, (y * 7 % 256) as u8, if x == y { 255 } else { 0 }]));
+        let Pixels::Exact(packed) = Pixels::exact(&img) else { unreachable!() };
+        let mut data = Vec::new();
+        // Also checks the checksum.
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&packed[..]), &mut data).unwrap();
+        let mut above = vec![0u8; 37 * 3];
+        for (y, row) in data.chunks(37 * 3 + 1).enumerate() {
+            assert_eq!(row[0], 2);
+            let line: Vec<u8> = row[1..].iter().zip(&above).map(|(v, a)| v.wrapping_add(*a)).collect();
+            assert_eq!(line, img.as_raw()[y * 37 * 3..(y + 1) * 37 * 3]);
+            above = line;
+        }
+        assert_eq!(data.len(), 300 * (37 * 3 + 1));
     }
 }
