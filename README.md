@@ -162,6 +162,7 @@ build-mac.sh
 |---|---|
 | `cargo test -p lustre-core --lib` | The engine by itself. Runs on any OS |
 | `cargo test --release -p lustre-core --test epson_driver` | What Epson's driver tells the printer: paper, quality and colours of every print mode, exact sizes and places, borderless edges, disc labels |
+| `cargo test --release -p lustre-core --test airprint` | Printing without Epson's driver, through macOS's AirPrint converter |
 | `cargo test --release -p lustre-core --test colorsync` | Colours against Apple's ColorSync |
 | `tests/ui/run.py` | The interface with the app's real code, in a WebKit window off the screen. Add a word to run only some: `tests/ui/run.py printing` |
 | `tests/commands.py` | That the interface and the app agree on their commands |
