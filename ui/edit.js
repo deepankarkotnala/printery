@@ -465,7 +465,7 @@ function syncSpots() {
     ? `<button type="button" class="btn full" data-edit="spots">${EDIT_ICON.spot} Remove spots</button>${n ? `<p class="hint">${plural(n, 'spot')} removed.</p>` : ''}`
     : `<label class="slider tune"><span>Size</span><input type="range" min="1" max="100" value="${ed.size}" data-size><output>${ed.size}</output></label>
       ${switchRow('Show structure', 'edit.structure', ed.show === 'structure')}
-      <p class="hint">Click a spot, or paint over a scratch. Lustre covers it from a matching place nearby: drag the dashed outline to choose another. Delete puts a spot back.</p>
+      <p class="hint">Click a spot, or paint over a scratch. Printery covers it from a matching place nearby: drag the dashed outline to choose another. Delete puts a spot back.</p>
       <div class="btn-row"><button type="button" class="btn small" data-edit="spots">Done</button>${n ? `<button type="button" class="btn small" data-edit="clear-spots">Bring back all ${n > 1 ? n : ''}</button>` : ''}</div>`;
 }
 

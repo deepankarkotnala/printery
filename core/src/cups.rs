@@ -305,7 +305,7 @@ pub enum Colors {
     /// The printer, with its maker's idea of a nice photo.
     #[default]
     Printer,
-    /// Lustre, to match the screen, with the profile its maker measured for the paper.
+    /// Printery, to match the screen, with the profile its maker measured for the paper.
     Screen,
 }
 
@@ -488,8 +488,8 @@ pub fn submit(printer: &str, file: &Path, title: &str, copies: u32, options: &BT
         .ok_or_else(|| format!("Unexpected reply from lp: {}", out.trim()))
 }
 
-/// How a job's title starts, to know Lustre's own ones.
-pub const JOB_PREFIX: &str = "Lustre - ";
+/// How a job's title starts, to know Printery's own ones.
+pub const JOB_PREFIX: &str = "Printery - ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -520,7 +520,7 @@ pub fn job(printer: &str, id: &str) -> Job {
     found.unwrap_or(Job { id: id.into(), state: JobState::Unknown, problem: None })
 }
 
-/// Lustre's jobs that aren't finished, also those from the last time it ran.
+/// Printery's jobs that aren't finished, also those from the last time it ran.
 pub fn open_jobs(printer: &str) -> Vec<Job> {
     let answer = ask(printer, "Get-Jobs", "ATTR boolean my-jobs true\nATTR keyword which-jobs not-completed").unwrap_or_default();
     parse_jobs(printer, &answer).into_iter().filter(|(_, title)| title.starts_with(JOB_PREFIX)).map(|(job, _)| job).collect()
@@ -669,7 +669,7 @@ mod tests {
         let answer = |state: &str, reasons: &str, message: &str| format!(" 218 bytes in response
         status-code = successful-ok (successful-ok)
         attributes-charset (charset) = utf-8
-        job-name (nameWithoutLanguage) = Lustre - 2 photos on a4
+        job-name (nameWithoutLanguage) = Printery - 2 photos on a4
         job-id (integer) = 64
         job-state (enum) = {state}
         job-state-reasons (keyword) = processing-to-stop-point
@@ -690,9 +690,9 @@ mod tests {
         assert_eq!(read("processing", "media-empty-error", "x").1, says("The printer is out of paper"));
         assert_eq!(read("pending", "paused", "").0, JobState::Waiting);
 
-        let two = format!("{}        -- separator --\n{}", answer("pending", "none", ""), answer("processing", "none", "").replace("Lustre - 2 photos on a4", "Letter (draft) = final"));
+        let two = format!("{}        -- separator --\n{}", answer("pending", "none", ""), answer("processing", "none", "").replace("Printery - 2 photos on a4", "Letter (draft) = final"));
         let titles: Vec<String> = parse_jobs("EPSON", &two).into_iter().map(|(_, t)| t).collect();
-        assert_eq!(titles, ["Lustre - 2 photos on a4", "Letter (draft) = final"]);
+        assert_eq!(titles, ["Printery - 2 photos on a4", "Letter (draft) = final"]);
         assert!(parse_jobs("EPSON", " 72 bytes in response\n        status-code = client-error-not-found (gone)\n").is_empty());
     }
 

@@ -1,5 +1,5 @@
 'use strict';
-// Lustre UI. All layout and rendering happens in Rust (core/); this file only edits
+// Printery UI. All layout and rendering happens in Rust (core/); this file only edits
 // the document, shows the preview Rust returns, and calls print commands.
 // free.js has everything specific to the free layout, edit.js the photo editor.
 
@@ -755,7 +755,7 @@ function syncPrinterValues() {
     note.innerHTML = !S.plan ? '' : !choice
       ? '<p class="hint">There’s no colour profile for this paper type, so the printer converts the colours its own way.</p>'
       : S.colors === 'screen'
-        ? '<p class="hint">Lustre converts the colours with the maker’s profile for this paper. Turn on <b>Print preview</b> to see the result.</p>'
+        ? '<p class="hint">Printery converts the colours with the maker’s profile for this paper. Turn on <b>Print preview</b> to see the result.</p>'
         : '<p class="hint">The printer adjusts the colours to its maker’s taste. The preview can’t show that.</p>';
   }
   const s = $('#sends');
@@ -1129,7 +1129,7 @@ function follow(job) {
   setTimeout(look, pause);
 }
 
-/** Picks up prints that were still waiting when Lustre was closed. */
+/** Picks up prints that were still waiting when Printery was closed. */
 async function followOpenJobs() {
   if (S.printer) (await invoke('open_jobs', { printer: S.printer }).catch(() => null) ?? []).forEach(follow);
 }

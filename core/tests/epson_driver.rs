@@ -4,13 +4,13 @@
 //!
 //! Needs a Mac on which the Epson L8050 is set up with Epson's driver. Without it there's nothing
 //! to check, and the tests say so and pass. In release mode they take about half a minute:
-//! `cargo test --release -p lustre-core --test epson_driver`
+//! `cargo test --release -p printery-core --test epson_driver`
 #![cfg(target_os = "macos")]
 
-use lustre_core::cups::{self, Colors, JobState, PaperSupport};
-use lustre_core::epson;
-use lustre_core::model::{Disc, Doc, Layout, Mode, Photo, Placement};
-use lustre_core::session::{PrintRequest, Session};
+use printery_core::cups::{self, Colors, JobState, PaperSupport};
+use printery_core::epson;
+use printery_core::model::{Disc, Doc, Layout, Mode, Photo, Placement};
+use printery_core::session::{PrintRequest, Session};
 use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -96,7 +96,7 @@ impl Driver {
     fn filter(&self, name: &str, settings: &[String], dir: &Folder) -> Command {
         let mut c = Command::new(format!("{FILTERS}/{name}.app/Contents/MacOS/{name}"));
         // Run like this it can't ask the printer anything, and would wait for an answer.
-        c.arg0(&self.queue).args(["901", "lustre", "test", "1", &format!("{} EPIJ_Bidi_Com=0", settings.join(" "))]);
+        c.arg0(&self.queue).args(["901", "printery", "test", "1", &format!("{} EPIJ_Bidi_Com=0", settings.join(" "))]);
         c.env("TMPDIR", &dir.0).env("LANG", "en_US.UTF-8").env("CHARSET", "utf-8").env("PPD", &self.ppd).env("PRINTER", &self.queue);
         c.env("CONTENT_TYPE", "application/pdf").env("DEVICE_URI", "file:/dev/null").env("CUPS_SERVERROOT", "/etc/cups").env("CUPS_DATADIR", "/usr/share/cups");
         c
@@ -122,7 +122,7 @@ struct Folder(PathBuf);
 impl Folder {
     fn new() -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!("lustre-driver-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!("printery-driver-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).unwrap();
         Folder(dir)
     }
@@ -343,7 +343,7 @@ fn borderless_pages_lie_where_the_driver_puts_them() {
         let at = (cut_left as f32 - sent.left, cut_top as f32 - sent.top);
         let mount = epson::borderless_mount(paper.w_mm, paper.h_mm, DPI, page.w as f32 / px(paper.w_mm));
         let off = (at.0 - mount.x as f32, at.1 - mount.y as f32);
-        println!("{:6} paper at {at:?} of {} × {}, {off:?} from where Lustre expects it", paper.id, page.w, page.h);
+        println!("{:6} paper at {at:?} of {} × {}, {off:?} from where Printery expects it", paper.id, page.w, page.h);
         assert!(off.0.abs() <= 4.0 && off.1.abs() <= 4.0, "{}: more than 0.14 mm off: {off:?}", paper.id);
         assert!(page.w.abs_diff(mount.w as usize) <= 6 && page.h.abs_diff(mount.h as usize) <= 6, "{}", paper.id);
     });

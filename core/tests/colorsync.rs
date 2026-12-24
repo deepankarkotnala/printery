@@ -1,11 +1,11 @@
-//! Lustre's colours against Apple's ColorSync, in ΔE 2000, where a difference of 1 can just be
+//! Printery's colours against Apple's ColorSync, in ΔE 2000, where a difference of 1 can just be
 //! seen when two colours touch. Needs a Mac with Apple's developer tools, and Epson's L8050 driver
 //! for the papers. In release mode it takes some seconds:
-//! `cargo test --release -p lustre-core --test colorsync`
+//! `cargo test --release -p printery-core --test colorsync`
 #![cfg(target_os = "macos")]
 
-use lustre_core::color::{light, to_working, Light, Meaning, Output, Space};
-use lustre_core::paper_profile::PaperProfile;
+use printery_core::color::{light, to_working, Light, Meaning, Output, Space};
+use printery_core::paper_profile::PaperProfile;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -121,7 +121,7 @@ fn photos_get_the_colours_apple_gives_them() {
     }
 }
 
-// Lustre's own colour space against XYZ under the light that Lab is meant for (D50).
+// Printery's own colour space against XYZ under the light that Lab is meant for (D50).
 const TO_XYZ: [[f64; 3]; 3] = [[0.7976749, 0.1351917, 0.0313534], [0.2880402, 0.7118741, 0.0000857], [0.0, 0.0, 0.8252100]];
 const WHITE: [f64; 3] = [0.9642, 1.0, 0.8249];
 

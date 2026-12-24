@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn printer_pages_are_upright_and_blank_sheets_are_skipped() {
-        let file = std::env::temp_dir().join("lustre-test-job.png");
+        let file = std::env::temp_dir().join("printery-test-job.png");
         RgbImage::from_pixel(40, 30, Rgb([200, 60, 30])).save(&file).unwrap();
         let photo = Photo { path: file.to_string_lossy().into_owned(), copies: 2, ..Default::default() };
         let at = |page| Placement { page, x: 10.0, y: 10.0, w: 40.0, h: 30.0, ..Default::default() };

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds Lustre.app as a native Apple Silicon (arm64) app. Run on your Mac:
+# Builds Printery.app as a native Apple Silicon (arm64) app. Run on your Mac:
 #   bash build-mac.sh             # build
 #   bash build-mac.sh --install   # build, copy to /Applications and open it
 set -euo pipefail
@@ -24,17 +24,17 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 rustup target add "$TARGET" >/dev/null
 
-# 3. Tauri's bundler, which turns the binary into Lustre.app (one-time, a few minutes).
+# 3. Tauri's bundler, which turns the binary into Printery.app (one-time, a few minutes).
 if ! cargo tauri --version >/dev/null 2>&1; then
   echo "→ Installing tauri-cli…"
   cargo install tauri-cli --version "^2" --locked
 fi
 
 # 4. Build.
-echo "→ Building Lustre for Apple Silicon…"
+echo "→ Building Printery for Apple Silicon…"
 cargo tauri build --target "$TARGET" --bundles app
 
-APP="target/$TARGET/release/bundle/macos/Lustre.app"
+APP="target/$TARGET/release/bundle/macos/Printery.app"
 BIN="$(find "$APP/Contents/MacOS" -type f -perm +111 | head -1)"
 echo
 echo "✓ Built $APP"
@@ -48,11 +48,11 @@ if [[ -d /Library/Printers/EPSON ]]; then
 fi
 
 if [[ "${1:-}" == "--install" ]]; then
-  rm -rf /Applications/Lustre.app
+  rm -rf /Applications/Printery.app
   cp -R "$APP" /Applications/
   echo
-  echo "✓ Installed /Applications/Lustre.app"
-  open /Applications/Lustre.app
+  echo "✓ Installed /Applications/Printery.app"
+  open /Applications/Printery.app
 else
   echo
   echo "  Open it:    open \"$APP\""

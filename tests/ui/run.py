@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs Lustre's interface in WebKit, in windows far off the screen, and drives it with the
+"""Runs Printery's interface in WebKit, in windows far off the screen, and drives it with the
 scripts in this folder. The answers come from the app's own code (core/examples/ui_rig.rs).
 Nothing is printed: print jobs only become files.
 
@@ -26,7 +26,7 @@ WINDOW = OUT / "uirun"
 
 def prepare():
     """Builds the rig and the window that shows the interface, and draws the photos."""
-    subprocess.run(["cargo", "build", "--release", "-q", "-p", "lustre-core", "--example", "ui_rig"], cwd=PROJECT, check=True)
+    subprocess.run(["cargo", "build", "--release", "-q", "-p", "printery-core", "--example", "ui_rig"], cwd=PROJECT, check=True)
     OUT.mkdir(parents=True, exist_ok=True)
     source = HERE / "uirun.swift"
     if not WINDOW.exists() or WINDOW.stat().st_mtime < source.stat().st_mtime:

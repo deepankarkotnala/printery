@@ -1,11 +1,11 @@
 //! Renders sample pages to PNG + a PDF so the output can be inspected without a printer.
-//! `cargo run -p lustre-core --example render_demo -- <out-dir>`
+//! `cargo run -p printery-core --example render_demo -- <out-dir>`
 
 use image::Rgb;
-use lustre_core::color::{from_srgb, store, Output, Rgb16, Space};
-use lustre_core::model::*;
-use lustre_core::render::{render_page, RenderOptions};
-use lustre_core::text::{draw_text, Fonts, TextPath};
+use printery_core::color::{from_srgb, store, Output, Rgb16, Space};
+use printery_core::model::*;
+use printery_core::render::{render_page, RenderOptions};
+use printery_core::text::{draw_text, Fonts, TextPath};
 use std::path::PathBuf;
 
 fn sample_photo(path: &PathBuf, w: u32, h: u32, label: &str, hue: u8, fonts: &mut Fonts) {
@@ -40,7 +40,7 @@ fn main() {
     sample_photo(&port, 1000, 1500, "PORTRAIT", 90, &mut fonts);
     let p = |path: &PathBuf| Photo { path: path.to_string_lossy().into_owned(), ..Default::default() };
 
-    let mut src = |photo: &Photo| lustre_core::imaging::load(std::path::Path::new(&photo.path), Some(1600));
+    let mut src = |photo: &Photo| printery_core::imaging::load(std::path::Path::new(&photo.path), Some(1600));
     let preview = RenderOptions { dpi: 100.0, preview: true, hq: true };
 
     let cases: Vec<(&str, Doc)> = vec![
@@ -69,7 +69,7 @@ fn main() {
         println!("{name}: {:?} in {:?}, cells: {}", r.image.dimensions(), t.elapsed(), r.cells.len());
     }
     let t = std::time::Instant::now();
-    let pdf = lustre_core::job::build_pdf(&cases[2].1, &mut fonts, lustre_core::job::PRINT_DPI, &lustre_core::job::Target::File).unwrap();
+    let pdf = printery_core::job::build_pdf(&cases[2].1, &mut fonts, printery_core::job::PRINT_DPI, &printery_core::job::Target::File).unwrap();
     std::fs::write(out.join("fourup_a4.pdf"), &pdf).unwrap();
     println!("print PDF (A4 @ 360 dpi): {} KB in {:?}", pdf.len() / 1024, t.elapsed());
 }

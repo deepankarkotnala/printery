@@ -6,10 +6,10 @@
 //! `ui_rig --photos <folder>` draws the photos the tests use.
 
 use image::{Rgb, RgbImage};
-use lustre_core::cups::{self, OptionSource};
-use lustre_core::imaging::encode_jpeg;
-use lustre_core::session::{PrintRequest, Session};
-use lustre_core::{layout, render};
+use printery_core::cups::{self, OptionSource};
+use printery_core::imaging::encode_jpeg;
+use printery_core::session::{PrintRequest, Session};
+use printery_core::{layout, render};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};

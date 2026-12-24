@@ -1,16 +1,16 @@
-//! Shows exactly what Lustre would send for a photo, without printing it.
-//! `cargo run --release -p lustre-core --example dry_run -- <out-dir> <photo> <paper> [layout] [OPTION=choice ...]`
+//! Shows exactly what Printery would send for a photo, without printing it.
+//! `cargo run --release -p printery-core --example dry_run -- <out-dir> <photo> <paper> [layout] [OPTION=choice ...]`
 //! Writes `job.pdf` and `job.options` (one `key=value` per line).
 //!
 //! Besides the grid layouts, `layout` can be `disc`, or `free:x,y,w,h[,tilt]` in millimetres
 //! (several, for several prints). `landscape` turns the page, and `screen` matches the screen's
 //! colours instead of leaving them to the printer.
 
-use lustre_core::color::{Output, Space};
-use lustre_core::cups::{self, Colors};
-use lustre_core::model::{Doc, Layout, Mode, Photo, Placement};
-use lustre_core::paper_profile::PaperProfile;
-use lustre_core::{job, text::Fonts};
+use printery_core::color::{Output, Space};
+use printery_core::cups::{self, Colors};
+use printery_core::model::{Doc, Layout, Mode, Photo, Placement};
+use printery_core::paper_profile::PaperProfile;
+use printery_core::{job, text::Fonts};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

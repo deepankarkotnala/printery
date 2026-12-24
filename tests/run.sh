@@ -13,9 +13,9 @@ part() { # name, command...
   grep -E '^test result|scenarios passed|^ok   [0-9]+ commands|^FAIL|panicked at' "$OUT/$name.log" | sed 's/^/     /'
 }
 part commands tests/commands.py
-part core cargo test -p lustre-core --lib
-part colours cargo test --release -p lustre-core --test colorsync -- --nocapture
-part airprint cargo test --release -p lustre-core --test airprint
-part driver cargo test --release -p lustre-core --test epson_driver -- --nocapture
+part core cargo test -p printery-core --lib
+part colours cargo test --release -p printery-core --test colorsync -- --nocapture
+part airprint cargo test --release -p printery-core --test airprint
+part driver cargo test --release -p printery-core --test epson_driver -- --nocapture
 part interface tests/ui/run.py
 exit $FAILED

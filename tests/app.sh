@@ -4,23 +4,25 @@
 # Build the app first: bash build-mac.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
-APP="target/aarch64-apple-darwin/release/bundle/macos/Lustre.app"
+APP="target/aarch64-apple-darwin/release/bundle/macos/Printery.app"
 OUT="$PWD/target/ui-tests"
 HOME_FOLDER="$OUT/app-home"
-SETTINGS="$HOME_FOLDER/Library/Application Support/com.lustre.photoprint/prefs.json"
+SETTINGS="$HOME_FOLDER/Library/Application Support/com.printery.photoprint/prefs.json"
+# It starts with settings from when it was called Lustre, and has to take them over.
+BEFORE="$HOME_FOLDER/Library/Application Support/com.lustre.photoprint/prefs.json"
 [[ -d "$APP" ]] || { echo "Build the app first: bash build-mac.sh"; exit 1; }
 [[ -d "$OUT/photos" ]] || { echo "Run tests/ui/run.py first: it draws the photos."; exit 1; }
 
 rm -rf "$HOME_FOLDER"
-mkdir -p "$(dirname "$SETTINGS")"
-cat > "$SETTINGS" <<JSON
+mkdir -p "$(dirname "$BEFORE")"
+cat > "$BEFORE" <<JSON
 {"v": 1, "doc": {"mode": "photos", "paper": "a4", "layout": "2up", "photos": [
   {"path": "$OUT/photos/1-wall.jpg", "fit": "fit", "adjust": {"brightness": 10, "fade": 40, "spots": [{"points": [[0.29, 0.61]], "radius": 0.02, "from": [0.1, 0.02]}]}},
   {"path": "/not/connected/IMG_1.jpg", "adjust": {"exposure": 0.7}}]}}
 JSON
-HOME="$HOME_FOLDER" "$APP/Contents/MacOS/lustre" > "$OUT/app.log" 2>&1 &
+HOME="$HOME_FOLDER" "$APP/Contents/MacOS/printery" > "$OUT/app.log" 2>&1 &
 PID=$!
-for _ in $(seq 1 60); do sleep 0.25; grep -q '"lighter"' "$SETTINGS" && break; done
+for _ in $(seq 1 60); do sleep 0.25; grep -qs '"lighter"' "$SETTINGS" && break; done
 sleep 1
 python3 - "$SETTINGS" <<'PY'
 import json, sys

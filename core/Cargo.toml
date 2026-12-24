@@ -1,8 +1,8 @@
 [package]
-name = "lustre-core"
+name = "printery-core"
 version.workspace = true
 edition.workspace = true
-description = "Layout, rendering and CUPS printing engine for Lustre"
+description = "Layout, rendering and CUPS printing engine for Printery"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

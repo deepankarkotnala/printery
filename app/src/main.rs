@@ -4,16 +4,16 @@
 #[cfg(target_os = "macos")]
 mod macos;
 
-use lustre_core::cups::{self, Colors, Job, OptionSource, Plan, PrinterDetails, PrinterInfo};
-use lustre_core::editor::View;
-use lustre_core::imaging;
-use lustre_core::model::{Adjust, Doc, Mode, Photo, Placement, Spot};
-use lustre_core::ppd::Ppd;
-use lustre_core::session::{Edited, PhotoMeta, Preview, PrintRequest, Session};
-use lustre_core::{layout, paper, render};
+use printery_core::cups::{self, Colors, Job, OptionSource, Plan, PrinterDetails, PrinterInfo};
+use printery_core::editor::View;
+use printery_core::imaging;
+use printery_core::model::{Adjust, Doc, Mode, Photo, Placement, Spot};
+use printery_core::ppd::Ppd;
+use printery_core::session::{Edited, PhotoMeta, Preview, PrintRequest, Session};
+use printery_core::{layout, paper, render};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -152,7 +152,7 @@ fn job_title(doc: &Doc) -> String {
 /// Writes the job to a file for as long as `work` needs it.
 fn with_file<T>(pdf: &[u8], work: impl FnOnce(PathBuf) -> T) -> Res<T> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let file = std::env::temp_dir().join(format!("lustre-{stamp}.pdf"));
+    let file = std::env::temp_dir().join(format!("printery-{stamp}.pdf"));
     std::fs::write(&file, pdf).map_err(|e| format!("Could not write the print file: {e}"))?;
     let result = work(file.clone());
     let _ = std::fs::remove_file(&file);
@@ -180,7 +180,7 @@ async fn job_state(printer: String, job_id: String) -> Res<Job> {
     Ok(cups::job(&printer, &job_id))
 }
 
-/// Lustre's jobs that aren't finished, also from the last time it ran.
+/// Printery's jobs that aren't finished, also from the last time it ran.
 #[tauri::command(rename_all = "snake_case")]
 async fn open_jobs(printer: String) -> Res<Vec<Job>> {
     Ok(cups::open_jobs(&printer))
@@ -243,7 +243,10 @@ fn prefs_file(app: &AppHandle) -> Res<PathBuf> {
 
 #[tauri::command(rename_all = "snake_case")]
 async fn load_prefs(app: AppHandle) -> Res<serde_json::Value> {
-    let text = std::fs::read_to_string(prefs_file(&app)?).unwrap_or_default();
+    let file = prefs_file(&app)?;
+    // The app was called Lustre until December 2026. Its settings are still where they were.
+    let before = file.parent().and_then(Path::parent).map(|dir| dir.join("com.lustre.photoprint/prefs.json"));
+    let text = std::fs::read_to_string(&file).or_else(|_| std::fs::read_to_string(before.unwrap_or_default())).unwrap_or_default();
     Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
 }
 
@@ -293,5 +296,5 @@ fn main() {
             save_prefs,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Lustre");
+        .expect("error while running Printery");
 }

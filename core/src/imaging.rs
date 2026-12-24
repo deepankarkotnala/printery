@@ -149,7 +149,7 @@ fn tiff_tag(path: &Path, tag: u32) -> Option<u32> {
 #[cfg(target_os = "macos")]
 fn convert_with_sips(path: &Path) -> Option<Decoded> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
-    let name = format!("lustre-sips-{}-{}.tiff", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+    let name = format!("printery-sips-{}-{}.tiff", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
     let out = std::env::temp_dir().join(name);
     let ok = std::process::Command::new("/usr/bin/sips")
         .args(["-s", "format", "tiff"]) // uncompressed, so it only takes a moment
@@ -319,7 +319,7 @@ mod tests {
         file.extend((entries.len() as u16).to_be_bytes());
         entries.iter().for_each(|(t, k, v)| file.extend(entry(*t, *k, *v)));
         file.extend([0; 4]);
-        let path = std::env::temp_dir().join("lustre-test-sideways.tiff");
+        let path = std::env::temp_dir().join("printery-test-sideways.tiff");
         std::fs::write(&path, file).unwrap();
         let s = load(&path, None).unwrap();
         assert_eq!(s.img.dimensions(), (1, 2));
@@ -335,7 +335,7 @@ mod tests {
         assert!(is_picture(Path::new("b.JPG")) && !is_picture(Path::new("b.nef")) && extensions().contains(&"dng"));
         // A DNG under another name: a TIFF file with a DNG version among its notes. Opening it
         // must not show the little picture inside, even where macOS can't develop it.
-        let file = std::env::temp_dir().join("lustre-test-renamed.tif");
+        let file = std::env::temp_dir().join("printery-test-renamed.tif");
         let mut bytes = b"II*\0\x08\0\0\0\x01\0".to_vec();
         bytes.extend(50706u16.to_le_bytes());
         bytes.extend([1, 0, 4, 0, 0, 0, 1, 4, 0, 0, 0, 0, 0, 0]);
@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn photos_load_upright_with_their_colours() {
-        let file = std::env::temp_dir().join("lustre-test-load.jpg");
+        let file = std::env::temp_dir().join("printery-test-load.jpg");
         // A strong P3 red that sRGB can't hold, in a file large enough to be made smaller.
         let img = RgbImage::from_pixel(600, 400, image::Rgb([240, 40, 30]));
         std::fs::write(&file, encode_jpeg(&img, 100, Some(Space::DisplayP3)).unwrap()).unwrap();

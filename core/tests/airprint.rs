@@ -3,12 +3,12 @@
 //! L8050's papers; airprint.ppd is what macOS made of it.
 #![cfg(target_os = "macos")]
 
-use lustre_core::color::{Output, Space};
-use lustre_core::cups::{self, Colors, OptionSource};
-use lustre_core::job::{self, Target};
-use lustre_core::model::{Doc, Layout, Photo, Placement};
-use lustre_core::ppd;
-use lustre_core::text::Fonts;
+use printery_core::color::{Output, Space};
+use printery_core::cups::{self, Colors, OptionSource};
+use printery_core::job::{self, Target};
+use printery_core::model::{Doc, Layout, Photo, Placement};
+use printery_core::ppd;
+use printery_core::text::Fonts;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,7 +64,7 @@ fn print(name: &str, doc: Doc, media: &str) -> Page {
     let description = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/airprint.ppd");
     let printer = ppd::parse(&ppd::decode_bytes(&std::fs::read(&description).unwrap()));
     let margin_mm = cups::details("Test", &printer, OptionSource::Ppd).papers.iter().find(|p| p.id == doc.paper).unwrap().margin_mm;
-    let folder: PathBuf = std::env::temp_dir().join(format!("lustre-airprint-{}-{name}", std::process::id()));
+    let folder: PathBuf = std::env::temp_dir().join(format!("printery-airprint-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let photo = folder.join("black.png");
     image::RgbImage::new(60, 60).save(&photo).unwrap();

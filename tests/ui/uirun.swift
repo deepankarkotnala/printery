@@ -1,5 +1,5 @@
 // uirun <ui folder> <ui_rig program | mock> <folder> <script.js> [width height [light]]
-// Shows Lustre's interface in WebKit, in a window far off the screen, and drives it with script.js,
+// Shows Printery's interface in WebKit, in a window far off the screen, and drives it with script.js,
 // which can save pictures: `await shot('name')`. With "mock" it's the interface as a browser shows it.
 import AppKit
 import WebKit

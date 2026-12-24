@@ -1,8 +1,10 @@
-# Lustre
+# Printery
+
+*Called Lustre until December 2026, as this folder still is.*
 
 A native Apple Silicon replacement for **Epson Photo+** on macOS: borderless photo prints, multi-photo sheets, CD/DVD labels with curved text, and a photo editor. Built for the **Epson L8050**, and it works with any Epson (or other) printer that's set up in macOS.
 
-Written in Rust with Tauri. It compiles to `arm64` machine code, so it **runs without Rosetta**. It is a clean-room re-implementation of the features, not Epson code, and Lustre is not affiliated with Epson.
+Written in Rust with Tauri. It compiles to `arm64` machine code, so it **runs without Rosetta**. It is a clean-room re-implementation of the features, not Epson code, and Printery is not affiliated with Epson.
 
 ## What it does
 
@@ -25,13 +27,13 @@ Written in Rust with Tauri. It compiles to `arm64` machine code, so it **runs wi
 Copy this folder to your Mac (skip `target/` if it exists), then in Terminal:
 
 ```bash
-cd path/to/Lustre
+cd path/to/Printery
 bash build-mac.sh --install
 ```
 
-The first run installs Apple's command-line tools, Rust and the Tauri bundler if they're missing, which takes a while. Later builds take about five minutes. When it finishes, the script prints the app's architecture (`arm64`) and opens **/Applications/Lustre.app**.
+The first run installs Apple's command-line tools, Rust and the Tauri bundler if they're missing, which takes a while. Later builds take about five minutes. When it finishes, the script prints the app's architecture (`arm64`) and opens **/Applications/Printery.app**.
 
-To build without installing, run `bash build-mac.sh`. The app is written to `target/aarch64-apple-darwin/release/bundle/macos/Lustre.app`.
+To build without installing, run `bash build-mac.sh`. The app is written to `target/aarch64-apple-darwin/release/bundle/macos/Printery.app`.
 
 ## Set up the printer once
 
@@ -40,7 +42,7 @@ To build without installing, run `bash build-mac.sh`. The app is written to `tar
 
 ### macOS 28 and later
 
-Lustre is `arm64` only and relies on nothing but frameworks and command-line tools that come with macOS. Two things outside Lustre matter as well:
+Printery is `arm64` only and relies on nothing but frameworks and command-line tools that come with macOS. Two things outside Printery matter as well:
 
 - **Rosetta goes away in macOS 28**, except for some old games. The Epson driver runs inside the macOS print system, so it has to be native too. The L8050 driver is: in December 2026, all 136 of its programs and libraries included `arm64`. `build-mac.sh` lists them after each build, or check by hand:
 
@@ -48,7 +50,7 @@ Lustre is `arm64` only and relies on nothing but frameworks and command-line too
   find /Library/Printers/EPSON -type f -perm +111 -exec lipo -archs {} \; 2>/dev/null | sort | uniq -c
   ```
 
-- **Classic printer drivers are on their way out.** Apple's documentation says CUPS drivers "will no longer be supported in a future feature release", without saying which. The L8050 depends on its driver, because [Epson lists AirPrint as not supported](https://www.epson.co.kr/L8050) for it. So before you install a new version of macOS, check that Epson's driver works with it. Printers that do have AirPrint can be added again that way: Lustre then uses the paper types and qualities AirPrint offers, without the CD/DVD tray and the maker's colours.
+- **Classic printer drivers are on their way out.** Apple's documentation says CUPS drivers "will no longer be supported in a future feature release", without saying which. The L8050 depends on its driver, because [Epson lists AirPrint as not supported](https://www.epson.co.kr/L8050) for it. So before you install a new version of macOS, check that Epson's driver works with it. Printers that do have AirPrint can be added again that way: Printery then uses the paper types and qualities AirPrint offers, without the CD/DVD tray and the maker's colours.
 
 macOS 28 isn't out yet, so none of this could be tried on it. The AirPrint route was tested on macOS 27 with Apple's own converter and an imitation printer.
 
@@ -77,7 +79,7 @@ macOS 28 isn't out yet, so none of this could be tried on it. The AirPrint route
 
 ## Making prints look like the screen
 
-1. Under **Printer**, keep **Colours** on **Match screen**. Lustre then converts the colours with Epson's profile for the paper type and turns the driver's own colour adjustment off. **Epson look** leaves the colours to the printer instead, as Epson Photo+ does.
+1. Under **Printer**, keep **Colours** on **Match screen**. Printery then converts the colours with Epson's profile for the paper type and turns the driver's own colour adjustment off. **Epson look** leaves the colours to the printer instead, as Epson Photo+ does.
 2. Click **Match screen to paper…** and follow the steps once. Screen brightness never changes the print, only how it compares: next to a screen that is brighter than paper, every print looks dark.
 3. Turn on **Print preview** to see what ink on that paper can show. Very vivid colours get calmer.
 
@@ -110,7 +112,7 @@ Epson supplies one measured profile for all its glossy papers and one for matte 
  macOS print system (CUPS) → Epson driver → L8050
 ```
 
-Epson's driver names everything with numbers (`EPIJ_PSrc=3` is "Borderless", `EPIJ_Medi=92` is a glossy paper). Lustre reads the printer's PPD file to translate those codes. It sets the structural options itself (page size, Page Setup, the CD/DVD tray and media), so they always match the layout. You choose paper type and quality.
+Epson's driver names everything with numbers (`EPIJ_PSrc=3` is "Borderless", `EPIJ_Medi=92` is a glossy paper). Printery reads the printer's PPD file to translate those codes. It sets the structural options itself (page size, Page Setup, the CD/DVD tray and media), so they always match the layout. You choose paper type and quality.
 
 ### Why resolution matters so much
 
@@ -135,11 +137,11 @@ For **Match screen** the page carries ink values that are labelled Adobe RGB, so
 
 ### How sizes stay exact
 
-Pages with margins are printed 1:1. Borderless pages aren't: so that ink reaches past the paper's edge, the driver enlarges them by 3 to 7 %, depending on the paper, and prints them 0.6 to 0.8 mm low. A photo would lose 3 mm at the sides and up to 5 mm at the bottom that way. Lustre cancels both by drawing the page onto a slightly larger one (`borderless_mount` in `epson.rs`), so what the preview shows is what lands on the paper. Measured in the data the driver sends to the printer, prints are within 0.1 mm of the size asked. Their position on the paper also depends on how straight it feeds.
+Pages with margins are printed 1:1. Borderless pages aren't: so that ink reaches past the paper's edge, the driver enlarges them by 3 to 7 %, depending on the paper, and prints them 0.6 to 0.8 mm low. A photo would lose 3 mm at the sides and up to 5 mm at the bottom that way. Printery cancels both by drawing the page onto a slightly larger one (`borderless_mount` in `epson.rs`), so what the preview shows is what lands on the paper. Measured in the data the driver sends to the printer, prints are within 0.1 mm of the size asked. Their position on the paper also depends on how straight it feeds.
 
 The driver's page for discs is as large as A4, with the disc's centre 74.9 mm from the left and 67.5 mm from the top. The driver lets no ink through anywhere else, and Epson Photo+ uses the same place.
 
-The driver has no borderless A5 or A6. Asked for one, it silently lowers the quality, so Lustre keeps a white border there and says so.
+The driver has no borderless A5 or A6. Asked for one, it silently lowers the quality, so Printery keeps a white border there and says so.
 
 With AirPrint, the printer itself decides how much it enlarges borderless pages. Keep prints inside the dashed line if their size has to be exact.
 
@@ -160,10 +162,10 @@ build-mac.sh
 
 | | |
 |---|---|
-| `cargo test -p lustre-core --lib` | The engine by itself. Runs on any OS |
-| `cargo test --release -p lustre-core --test epson_driver` | What Epson's driver tells the printer: paper, quality and colours of every print mode, exact sizes and places, borderless edges, disc labels |
-| `cargo test --release -p lustre-core --test airprint` | Printing without Epson's driver, through macOS's AirPrint converter |
-| `cargo test --release -p lustre-core --test colorsync` | Colours against Apple's ColorSync |
+| `cargo test -p printery-core --lib` | The engine by itself. Runs on any OS |
+| `cargo test --release -p printery-core --test epson_driver` | What Epson's driver tells the printer: paper, quality and colours of every print mode, exact sizes and places, borderless edges, disc labels |
+| `cargo test --release -p printery-core --test airprint` | Printing without Epson's driver, through macOS's AirPrint converter |
+| `cargo test --release -p printery-core --test colorsync` | Colours against Apple's ColorSync |
 | `tests/ui/run.py` | The interface with the app's real code, in a WebKit window off the screen. Add a word to run only some: `tests/ui/run.py printing` |
 | `tests/commands.py` | That the interface and the app agree on their commands |
 | `bash tests/app.sh` | Starts the built app with settings of its own |
@@ -173,16 +175,16 @@ The driver and interface tests need the L8050 to be set up with Epson's driver, 
 ## Development
 
 ```bash
-cargo run --release -p lustre-core --example render_demo -- out # sample pages as PNG + PDF
+cargo run --release -p printery-core --example render_demo -- out # sample pages as PNG + PDF
 cargo tauri dev                                                 # run the app with live UI reload
 ```
 
 To see what would be sent for a photo without printing it (writes `job.pdf` and `job.options`):
 
 ```bash
-cargo run --release -p lustre-core --example dry_run -- out photo.jpg 4x6 borderless EPIJ_Medi=92 EPIJ_Qual=306
-cargo run --release -p lustre-core --example dry_run -- out photo.jpg a4 free:20,30,100,150 EPIJ_Medi=92   # x, y, width, height in mm
-cargo run --release -p lustre-core --example dry_run -- out photo.jpg 4x6 screen EPIJ_Medi=92                  # colours that match the screen
+cargo run --release -p printery-core --example dry_run -- out photo.jpg 4x6 borderless EPIJ_Medi=92 EPIJ_Qual=306
+cargo run --release -p printery-core --example dry_run -- out photo.jpg a4 free:20,30,100,150 EPIJ_Medi=92   # x, y, width, height in mm
+cargo run --release -p printery-core --example dry_run -- out photo.jpg 4x6 screen EPIJ_Medi=92                  # colours that match the screen
 ```
 
 To work on the design without the app, open `ui/index.html?demo` in a browser. `dev-mock.js` stands in for the Rust side there. Useful URL options are `&mode=disc`, `&layout=free`, `&layout=index` and `&scroll`.
@@ -190,5 +192,5 @@ To work on the design without the app, open `ui/index.html?demo` in a browser. `
 If you build through GitHub Actions instead of locally, macOS quarantines the downloaded, unsigned app. Clear the flag after copying it to Applications:
 
 ```bash
-xattr -dr com.apple.quarantine /Applications/Lustre.app
+xattr -dr com.apple.quarantine /Applications/Printery.app
 ```

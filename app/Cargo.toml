@@ -1,15 +1,15 @@
 [package]
-name = "lustre"
+name = "printery"
 version.workspace = true
 edition.workspace = true
-description = "Lustre - photo & CD/DVD label printing for Epson printers on macOS"
-default-run = "lustre"
+description = "Printery - photo & CD/DVD label printing for Epson printers on macOS"
+default-run = "printery"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-lustre-core = { path = "../core" }
+printery-core = { path = "../core" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }

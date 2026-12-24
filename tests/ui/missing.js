@@ -58,5 +58,5 @@ answer({ load_photos: async ({ paths }) => (await real('load_photos', { paths: p
 window.dispatchEvent(new Event('focus'));
 await until(() => !lost().length, 5000);
 await settle();
-check('coming back to Lustre finds them by itself', !lost().length && !$('.thumb.bad') && placed() === before, lost().length);
+check('coming back to Printery finds them by itself', !lost().length && !$('.thumb.bad') && placed() === before, lost().length);
 return finish();

@@ -312,7 +312,7 @@ mod tests {
 
     #[test]
     fn folders_count_each_photo_once() {
-        let dir = std::env::temp_dir().join("lustre-test-folder");
+        let dir = std::env::temp_dir().join("printery-test-folder");
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["DSC2.ARW", "DSC1.ARW", "DSC1.JPG", "b.heic", "notes.txt"] {
             std::fs::write(dir.join(name), "").unwrap();
