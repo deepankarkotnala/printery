@@ -36,7 +36,7 @@ To build without installing, run `bash build-mac.sh`. The app is written to `tar
 ## Set up the printer once
 
 1. Install Epson's macOS driver for the L8050 from Epson's support site.
-2. In **System Settings → Printers & Scanners**, add the printer and choose **"EPSON L8050 Series"** as the driver. Don't choose *AirPrint*: AirPrint can print photos, but it can't use the CD/DVD tray.
+2. In **System Settings → Printers & Scanners**, add the printer and choose **"EPSON L8050 Series"** as the driver. The L8050 has no AirPrint, so this driver is the only way to print on it. With printers that do have AirPrint, prefer the maker's driver too: AirPrint can't use a CD/DVD tray.
 
 ### macOS 28 and later
 
@@ -48,7 +48,7 @@ Lustre is `arm64` only and relies on nothing but frameworks and command-line too
   find /Library/Printers/EPSON -type f -perm +111 -exec lipo -archs {} \; 2>/dev/null | sort | uniq -c
   ```
 
-- **Classic printer drivers are on their way out.** Apple's documentation says CUPS drivers "will no longer be supported in a future feature release", without saying which. If a macOS update breaks the Epson driver, delete the printer and add it again with **AirPrint**. Lustre then uses the paper types and qualities AirPrint offers. You lose the CD/DVD tray and Epson's own photo colour mode.
+- **Classic printer drivers are on their way out.** Apple's documentation says CUPS drivers "will no longer be supported in a future feature release", without saying which. The L8050 depends on its driver, because [Epson lists AirPrint as not supported](https://www.epson.co.kr/L8050) for it. So before you install a new version of macOS, check that Epson's driver works with it. Printers that do have AirPrint can be added again that way: Lustre then uses the paper types and qualities AirPrint offers, without the CD/DVD tray and the maker's colours.
 
 macOS 28 isn't out yet, so none of this could be tried on it. The AirPrint route was tested on macOS 27 with Apple's own converter and an imitation printer.
 

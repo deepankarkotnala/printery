@@ -1,6 +1,6 @@
-//! Printing without Epson's driver, which is the way that's left if macOS drops printer drivers:
-//! jobs go through macOS's own AirPrint converter into a file. The printer is an imitation of an
-//! L8050 with AirPrint; airprint.ppd is what macOS made of it.
+//! Printing without a maker's driver, for printers that have AirPrint (the L8050 doesn't): jobs
+//! go through macOS's own AirPrint converter into a file. The printer is an imitation with the
+//! L8050's papers; airprint.ppd is what macOS made of it.
 #![cfg(target_os = "macos")]
 
 use lustre_core::color::{Output, Space};
