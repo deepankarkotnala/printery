@@ -1,4 +1,4 @@
-# Optional: builds Printery.app on GitHub's Apple Silicon runners if you push this repo.
+# Builds Printery.app on GitHub's Apple Silicon runners, for every version tag or by hand.
 name: Build macOS app
 
 on:
@@ -16,7 +16,7 @@ jobs:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Test the core
-        run: cargo test -p printery-core
+        run: cargo test -p printery-core --lib   # the other tests need a Mac with the Epson driver
       - name: Install tauri-cli
         run: cargo install tauri-cli --version "^2" --locked
       - name: Build

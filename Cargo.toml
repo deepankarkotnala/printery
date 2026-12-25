@@ -5,6 +5,9 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+authors = ["Deepankar Kotnala"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/deepankarkotnala/printery"
 
 [profile.release]
 opt-level = 3

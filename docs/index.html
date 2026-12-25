@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Printery: free Epson Photo+ alternative for Mac</title>
+<meta name="description" content="Printery is a free, open-source alternative to Epson Photo+ for Apple Silicon Macs. Borderless prints, exact layouts, colours that match the screen, CD/DVD labels and a photo editor.">
+<meta name="author" content="Deepankar Kotnala">
+<link rel="canonical" href="https://deepankarkotnala.github.io/printery/">
+<link rel="icon" href="images/icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Printery: free Epson Photo+ alternative for Mac">
+<meta property="og:description" content="Printery is a free, open-source alternative to Epson Photo+ for Apple Silicon Macs. Borderless prints, exact layouts, colours that match the screen, CD/DVD labels and a photo editor.">
+<meta property="og:url" content="https://deepankarkotnala.github.io/printery/">
+<meta property="og:image" content="https://deepankarkotnala.github.io/printery/images/social.jpg">
+<meta property="og:image:width" content="1280"><meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">[{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Printery", "description": "Printery is a free, open-source alternative to Epson Photo+ for Apple Silicon Macs. Borderless prints, exact layouts, colours that match the screen, CD/DVD labels and a photo editor.", "url": "https://deepankarkotnala.github.io/printery/", "image": "https://deepankarkotnala.github.io/printery/images/social.jpg", "screenshot": "https://deepankarkotnala.github.io/printery/images/free-layout.jpg", "applicationCategory": "MultimediaApplication", "operatingSystem": "macOS 12 or later", "processorRequirements": "Apple Silicon (M1 or later)", "downloadUrl": "https://github.com/deepankarkotnala/printery/releases/latest", "license": "https://www.gnu.org/licenses/gpl-3.0.html", "isAccessibleForFree": true, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "author": {"@type": "Person", "name": "Deepankar Kotnala", "url": "https://github.com/deepankarkotnala"}}, {"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Why was Printery made?", "acceptedAnswer": {"@type": "Answer", "text": "Deepankar Kotnala prints on an Epson L8050 and found that Epson Photo+ offered neither the features nor the stability needed for it."}}, {"@type": "Question", "name": "Which printers work?", "acceptedAnswer": {"@type": "Answer", "text": "It is built for and tested with the Epson L8050. Other printers that are set up in macOS should work too, but haven't been tested yet. Reports are welcome."}}, {"@type": "Question", "name": "Do I still need Epson's driver?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. Install the driver for your printer first; Printery prints through it."}}, {"@type": "Question", "name": "Is it free?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. It is free software under the GNU GPL v3."}}, {"@type": "Question", "name": "Is there a Windows version?", "acceptedAnswer": {"@type": "Answer", "text": "Not yet. It is planned, but not started. Help from developers is very welcome."}}, {"@type": "Question", "name": "Why does macOS warn me about the app?", "acceptedAnswer": {"@type": "Answer", "text": "macOS shows a warning because the app isn't notarised by Apple, which needs a paid developer account. The complete source code is public, and every release lists the checksum of its download. You can also build it yourself."}}]}]</script>
+<style>
+:root{color-scheme:dark;--a:#6eaaff;--bg:#141416;--panel:#1d1d20;--line:#2e2e33;--dim:#a9a9b2}
+*{box-sizing:border-box;margin:0}
+body{font:17px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:var(--bg);color:#f3f3f5}
+a{color:var(--a)}
+main,footer{max-width:1080px;margin:auto;padding:0 16px}
+header{text-align:center;padding:64px 0 36px}
+header img{width:96px;height:96px}
+h1{font-size:clamp(2rem,5.4vw,3.4rem);line-height:1.12;letter-spacing:-.02em;margin:18px auto 14px;max-width:18em;text-wrap:balance}
+header p{color:var(--dim);max-width:38em;margin:0 auto 26px}
+.b{display:inline-block;padding:13px 26px;border-radius:10px;background:var(--a);color:#101012;font-weight:650;text-decoration:none;margin:4px}
+.b.s{background:none;color:#f3f3f5;border:1px solid var(--line)}
+.b:focus-visible,summary:focus-visible{outline:2px solid #fff;outline-offset:3px}
+small{display:block;color:var(--dim);margin-top:14px}
+.shot{display:block;width:100%;height:auto;border-radius:12px;border:1px solid var(--line)}
+h2{font-size:1.7rem;margin:72px 0 20px;letter-spacing:-.01em}
+ul.f{list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:26px 32px}
+ul.f h3{font-size:1.05rem;margin-bottom:4px}
+ul.f p,details p{color:var(--dim)}
+ol{padding-left:1.3em} ol li{margin:8px 0}
+details{border-top:1px solid var(--line);padding:14px 0} summary{cursor:pointer;font-weight:600} details p{margin-top:8px}
+.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr));gap:16px;margin-top:16px}
+.by{margin-top:72px;padding:28px;background:var(--panel);border-radius:14px}
+footer{color:var(--dim);font-size:.87rem;padding-top:48px;padding-bottom:56px}
+</style>
+</head>
+<body>
+<main>
+<header>
+<img src="images/icon.png" alt="Printery app icon" width="96" height="96">
+<h1>The free, open-source alternative to Epson Photo+ for Mac</h1>
+<p>Print photos that look like your screen, at the exact size you want. Any layout, CD/DVD labels and a real photo editor, native on Apple Silicon.</p>
+<a class="b" href="https://github.com/deepankarkotnala/printery/releases/latest">Download for Mac</a>
+<a class="b s" href="https://github.com/deepankarkotnala/printery">Source on GitHub</a>
+<small>Free, GPL v3. For Macs with an M-series chip, macOS 12 or later.</small>
+</header>
+<img class="shot" src="images/free-layout.jpg" alt="Printery with six photos on an A4 sheet" width="1800" height="1125">
+<div class="pair"><img class="shot" loading="lazy" src="images/editor.jpg" alt="The photo editor in Printery" width="1800" height="1125"><img class="shot" loading="lazy" src="images/disc.jpg" alt="A CD label with curved text in Printery" width="1800" height="1125"></div>
+<h2>What it does</h2>
+<ul class="f"><li><h3>Exact layouts</h3><p>Any number of photos on a sheet, at the size, place and angle you choose.</p></li><li><h3>Colours that match the screen</h3><p>Converts with the measured profile for your paper, and previews what the ink can show.</p></li><li><h3>Photo editor</h3><p>Curves, colour mixer, colour grading, clarity, dehaze, spot removal and one-click looks.</p></li><li><h3>CD/DVD labels</h3><p>A photo or colour background with text along the arc.</p></li><li><h3>No wasted paper</h3><p>Shows paper, settings and number of sheets before anything prints, and warns about blurred photos.</p></li><li><h3>Every driver setting</h3><p>Under readable names, with the printer&#x27;s state and each print&#x27;s progress.</p></li></ul>
+<h2>Install</h2>
+<ol>
+<li><a href="https://github.com/deepankarkotnala/printery/releases/latest">Download the .dmg</a> and drag Printery into Applications.</li>
+<li>Open it once. macOS says it can't check the app, because Printery isn't notarised by Apple yet.</li>
+<li>Open System Settings → Privacy &amp; Security, scroll to Security, and click Open Anyway. You only do this once.</li>
+</ol>
+<h2>Questions</h2>
+<details><summary>Why was Printery made?</summary><p>Deepankar Kotnala prints on an Epson L8050 and found that Epson Photo+ offered neither the features nor the stability needed for it.</p></details><details><summary>Which printers work?</summary><p>It is built for and tested with the Epson L8050. Other printers that are set up in macOS should work too, but haven&#x27;t been tested yet. Reports are welcome.</p></details><details><summary>Do I still need Epson&#x27;s driver?</summary><p>Yes. Install the driver for your printer first; Printery prints through it.</p></details><details><summary>Is it free?</summary><p>Yes. It is free software under the GNU GPL v3.</p></details><details><summary>Is there a Windows version?</summary><p>Not yet. It is planned, but not started. Help from developers is very welcome.</p></details><details><summary>Why does macOS warn me about the app?</summary><p>macOS shows a warning because the app isn&#x27;t notarised by Apple, which needs a paid developer account. The complete source code is public, and every release lists the checksum of its download. You can also build it yourself.</p></details>
+<section class="by"><p><b>Printery was started by <a href="https://github.com/deepankarkotnala">Deepankar Kotnala</a> as a contribution to the photographers' community.</b> It is open source, and help is welcome: code, ideas, testing, or telling a photographer friend. <a href="https://github.com/deepankarkotnala/printery/blob/main/CONTRIBUTING.md">How to contribute</a></p></section>
+</main>
+<footer>© 2026 Deepankar Kotnala and contributors. See also <a href="https://deepankarkotnala.github.io/gulal/">Gulal</a>, a photo editor. Printery contains no Epson code and is not affiliated with or endorsed by Epson. Pictures on this page are computer-drawn.</footer>
+</body>
+</html>

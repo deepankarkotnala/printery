@@ -2,6 +2,9 @@
 name = "printery"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Printery - photo & CD/DVD label printing for Epson printers on macOS"
 default-run = "printery"
 

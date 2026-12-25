@@ -30,6 +30,9 @@
     "active": true,
     "targets": ["app", "dmg"],
     "category": "Photography",
+    "copyright": "© 2026 Deepankar Kotnala and contributors",
+    "license": "GPL-3.0-or-later",
+    "homepage": "https://github.com/deepankarkotnala/printery",
     "shortDescription": "Photo and CD/DVD label printing for Epson printers",
     "icon": [
       "icons/32x32.png",

@@ -1,0 +1,14 @@
+name: Something doesn't work
+description: Report a problem in Printery
+labels: [bug]
+body:
+  - type: markdown
+    attributes: { value: "Please don't attach private photos. Photos can contain the place they were taken." }
+  - type: textarea
+    attributes: { label: What happened, and what did you expect? }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: Steps to see it again }
+  - type: input
+    attributes: { label: Mac and macOS version, placeholder: "MacBook Air M2, macOS 27.3" }
+    validations: { required: true }

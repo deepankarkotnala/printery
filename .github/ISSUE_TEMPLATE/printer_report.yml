@@ -1,0 +1,14 @@
+name: Printer report
+description: Tell us how Printery works with your printer, good or bad
+labels: [printer]
+body:
+  - type: input
+    attributes: { label: Printer model, placeholder: "Epson ET-8550" }
+    validations: { required: true }
+  - type: dropdown
+    attributes: { label: How did it go?, options: [Everything worked, Some things worked, It didn't print] }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: Paper type and size, colours, borderless, anything odd }
+  - type: input
+    attributes: { label: macOS version }

@@ -2,6 +2,9 @@
 name = "printery-core"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Layout, rendering and CUPS printing engine for Printery"
 
 [dependencies]
