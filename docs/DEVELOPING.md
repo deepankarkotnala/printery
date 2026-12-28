@@ -99,7 +99,14 @@ build-mac.sh
 | `tests/commands.py` | That the interface and the app agree on their commands |
 | `bash tests/app.sh` | Starts the built app with settings of its own |
 
-The driver and interface tests need the L8050 to be set up with Epson's driver, but not switched on. Pictures and logs go to `target/ui-tests/`.
+On a Mac without an L8050, `tests/ui/run.py` uses a simulated printer. Run
+`tests/ui/run.py --simulate` to use it even with a printer installed. You can still
+filter scenarios, for example `tests/ui/run.py --simulate printing`. The rig uses
+a sample PPD and an in-memory colour profile. The interface, previews and PDF jobs
+still run through the app's code. Pictures and logs go to `target/ui-tests/`.
+
+The separate `epson_driver` tests still need the L8050 to be set up with Epson's
+driver, but not switched on.
 
 ## Development
 

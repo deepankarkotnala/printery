@@ -5,10 +5,12 @@ Nothing is printed: print jobs only become files.
 
     tests/ui/run.py             every scenario, four at a time
     tests/ui/run.py printing    only those with "printing" in their name
+    tests/ui/run.py --simulate  never look for an installed printer
 
 The first line of a scenario says what it starts with. Pictures, print jobs and logs go to
-target/ui-tests/<name>/. The Epson L8050 has to be set up on this Mac, but not switched on.
+target/ui-tests/<name>/. Without an L8050, the rig uses a sample printer and paper profile.
 """
+import argparse
 import json
 import re
 import subprocess
@@ -24,9 +26,12 @@ RIG = PROJECT / "target" / "release" / "examples" / "ui_rig"
 WINDOW = OUT / "uirun"
 
 
-def prepare():
+def prepare(simulate):
     """Builds the rig and the window that shows the interface, and draws the photos."""
-    subprocess.run(["cargo", "build", "--release", "-q", "-p", "printery-core", "--example", "ui_rig"], cwd=PROJECT, check=True)
+    build = ["cargo", "build", "--release", "-q", "-p", "printery-core", "--example", "ui_rig"]
+    if simulate:
+        build.extend(["--features", "test-printer"])
+    subprocess.run(build, cwd=PROJECT, check=True)
     OUT.mkdir(parents=True, exist_ok=True)
     source = HERE / "uirun.swift"
     if not WINDOW.exists() or WINDOW.stat().st_mtime < source.stat().st_mtime:
@@ -36,8 +41,12 @@ def prepare():
 
 
 def queue():
-    names = re.findall(r"^printer (\S*L8050\S*)", subprocess.run(["lpstat", "-p"], capture_output=True, text=True).stdout, re.M)
-    return names[0] if names else sys.exit("These tests need the Epson L8050 to be set up on this Mac.")
+    try:
+        listing = subprocess.run(["lpstat", "-p"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return None
+    match = re.search(r"^printer (\S*L8050\S*)", listing, re.M)
+    return match[1] if match else None
 
 
 def scenarios():
@@ -76,9 +85,16 @@ def run(name, script, start, printer):
 
 
 if __name__ == "__main__":
-    printer = queue()
-    words = sys.argv[1:]
-    prepare()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--simulate", action="store_true", help="use the sample printer even with an L8050 installed")
+    parser.add_argument("words", nargs="*", help="run scenarios matching any of these words")
+    args = parser.parse_args()
+    printer = None if args.simulate else queue()
+    words = args.words
+    prepare(simulate=printer is None)
+    if printer is None:
+        print("Using the simulated L8050.")
+        printer = "Printery_Test"
     chosen = [s for s in scenarios() if not words or any(w in s[0] for w in words)]
     with ThreadPoolExecutor(4) as four:
         results = list(four.map(lambda s: run(*s, printer), chosen))

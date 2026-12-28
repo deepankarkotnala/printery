@@ -158,7 +158,7 @@ impl Lut {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-printer"))]
 pub(crate) mod tests {
     use super::*;
 
@@ -168,11 +168,25 @@ pub(crate) mod tests {
         let curves = || std::array::from_fn(|_| ramp.clone());
         let corner = |f: &dyn Fn(usize, usize, usize) -> [f32; 3]| (0..8).map(|c| f(c >> 2, c >> 1 & 1, c & 1)).collect();
         let lab = (0.01, 1.0 / 256.0);
+        let chroma = 0.2;
         let from_ink = Lut { lab, grid: 2, input: curves(), output: curves(), cube: corner(&|r, g, b| {
-            [0.05 + 0.95 * (r + g + b) as f32 / 3.0, 0.5 + (r as f32 - g as f32) * 0.2, 0.5 + (g as f32 - b as f32) * 0.2]
+            [0.05 + 0.95 * (r + g + b) as f32 / 3.0, 0.5 + (r as f32 - g as f32) * chroma, 0.5 + (g as f32 - b as f32) * chroma]
         }) };
-        let to_ink = Lut { lab, grid: 2, input: curves(), output: curves(), cube: corner(&|l, _, _| [l as f32; 3]) };
+        // Invert the two colour differences above, keeping the mean at L* / 100.
+        let to_ink = Lut { lab, grid: 2, input: curves(), output: curves(), cube: corner(&|l, a, b| {
+            let rg = (a as f32 - 0.5) / chroma;
+            let gb = (b as f32 - 0.5) / chroma;
+            let g = l as f32 + (gb - rg) / 3.0;
+            [g + rg, g, g - gb]
+        }) };
         PaperProfile { to_ink, from_ink, black: to_light(5.0) }
+    }
+
+    #[test]
+    fn sample_paper_keeps_colours_distinct_in_a_proof() {
+        let p = sample();
+        let [r, g, b] = p.look(p.ink([0.6, 0.1, 0.1]));
+        assert!(r > g + 0.1 && r > b + 0.1, "{r} {g} {b}");
     }
 
     #[test]

@@ -109,6 +109,30 @@ pub struct Job {
 // ---------------------------------------------------------------- printers
 
 impl Session {
+    /// The UI rig uses the usual planning, proofing and PDF paths with a printer kept in memory.
+    #[cfg(any(test, feature = "test-printer"))]
+    pub fn with_test_printer(name: &str) -> Self {
+        use crate::ppd::{self, PageSize};
+
+        let mut driver = ppd::parse(ppd::SAMPLE_EPSON);
+        // The parser tests deliberately use a PPD without these sizes.
+        for id in ["5x7", "3.5x5", "letter", "a6"] {
+            let p = crate::paper::find(id).unwrap();
+            driver.sizes.push(PageSize {
+                key: id.into(), label: p.name.into(), w_mm: p.w_mm, h_mm: p.h_mm,
+                margins_mm: [3.0; 4], borderless_scale: 1.0,
+            });
+        }
+        // Use only the in-memory profile, never the example file paths from the PPD.
+        let profile = "Photo Glossy";
+        driver.profiles = vec![(profile.into(), profile.into())];
+
+        let session = Self::default();
+        lock(&session.drivers).insert(name.into(), (driver, OptionSource::Ppd));
+        lock(&session.profiles).insert(profile.into(), Arc::new(crate::paper_profile::tests::sample()));
+        session
+    }
+
     /// The driver's options; `refresh` reads them again.
     fn driver(&self, printer: &str, refresh: bool) -> (Ppd, OptionSource) {
         if !refresh {
@@ -309,6 +333,17 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_printer_can_proof_glossy_but_not_plain_paper() {
+        let session = Session::with_test_printer("test");
+        let plan = |media: &str| session.plan(&Doc::default(), "test",
+            &BTreeMap::from([("EPIJ_Medi".into(), media.into())]), Colors::Screen);
+        let glossy = plan("145");
+        assert_eq!(glossy.colors, Colors::Screen);
+        assert!(matches!(session.screen(glossy.profile.as_deref()), Ok(Output::Proof(_))));
+        assert_eq!(plan("0").colors, Colors::Printer);
+    }
 
     #[test]
     fn folders_count_each_photo_once() {

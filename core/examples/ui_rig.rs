@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+const TEST_PRINTER: &str = "Printery_Test";
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match &args[..] {
@@ -25,6 +27,9 @@ fn main() {
 }
 
 fn answer(folder: &Path) {
+    #[cfg(feature = "test-printer")]
+    let session = Session::with_test_printer(TEST_PRINTER);
+    #[cfg(not(feature = "test-printer"))]
     let session = Session::default();
     for line in std::io::stdin().lock().lines() {
         let question: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -44,6 +49,9 @@ fn run(s: &Session, folder: &Path, cmd: &str, args: &Value) -> Result<Value, Str
     let text = |name: &str| args[name].as_str().unwrap_or_default();
     let save = |name: &str, data: &[u8]| std::fs::write(folder.join(name), data).map_err(|e| e.to_string());
     Ok(match cmd {
+        "list_printers" if cfg!(feature = "test-printer") => json!([{
+            "name": TEST_PRINTER, "description": "Test L8050", "is_default": true, "state": "idle"
+        }]),
         "list_printers" => json!(cups::list_printers()?),
         "printer_details" => json!(s.printer_details(text("name"), false)),
         "papers" => json!(cups::details("", &Default::default(), OptionSource::None).papers),

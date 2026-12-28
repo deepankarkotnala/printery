@@ -325,7 +325,7 @@ pub fn parse_lpoptions(text: &str) -> Ppd {
     ppd
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-printer"))]
 pub(crate) const SAMPLE_EPSON: &str = r#"*PPD-Adobe: "4.3"
 *NickName: "EPSON L8050 Series"
 *EPIJDriverBasePath: "/Library/Printers/EPSON/InkjetPrinter2"
@@ -409,7 +409,8 @@ setpagedevice"
 *CloseUI: *EPIJ_Size
 *OpenUI *EPIJ_Medi/Media Type: PickOne
 *DefaultEPIJ_Medi: 0
-*EPIJ_Medi 0/plain papers: ""
+*EPIJ_Medi 0/Plain paper: ""
+*EPIJ_Medi 145/Photo Paper Glossy: ""
 *EPIJ_Medi 92/Epson Ultra Glossy: ""
 *EPIJ_Medi 13/Epson Premium Glossy: ""
 *EPIJ_Medi 12/Epson Matte: ""
@@ -476,6 +477,7 @@ setpagedevice"
 *OpenUI *MediaType/MediaType: PickOne
 *DefaultMediaType: 0
 *MediaType 0/Plain paper: ""
+*MediaType 145/Photo Paper Glossy: ""
 *MediaType 92/Epson Ultra Glossy: ""
 *MediaType 13/Epson Premium Glossy: ""
 *MediaType 12/Epson Matte: ""
